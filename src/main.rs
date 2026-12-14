@@ -512,7 +512,7 @@ impl App {
         self.save_game();
     }
 
-    /// Left click: open a hidden cell, or open around a number whose flags match.
+    /// Left click: open a hidden cell, or open or flag around a number when its count allows.
     fn act_reveal(&mut self, i: usize) {
         if self.board.over() || self.gen.is_some() {
             return;
@@ -532,6 +532,11 @@ impl App {
                 let _ = tx.send(generate(&grid, mines, i, seed, fair, Duration::from_millis(1200)));
             });
             self.gen = Some((rx, i));
+            return;
+        }
+        // A number that cannot open anything flags its hidden cells, if all must be mines.
+        if self.board.state[i] == REVEALED && !self.board.can_chord(i) && self.board.can_flag_chord(i) {
+            self.act_flag(i);
             return;
         }
         self.push_undo();
@@ -1576,7 +1581,7 @@ impl App {
             ("", ""),
             ("Left click", "open a cell"),
             ("Right click", "flag a mine"),
-            ("Left click a number", "open the cells around it, once its flags match"),
+            ("Left click a number", "open the cells around it, or flag them if all are mines"),
             ("Right click a number", "flag the cells around it, if all must be mines"),
             ("Middle click or P", "pin a number, then point at another to compare the two"),
             ("Hold Shift", "fade every cell the cursor does not touch"),
@@ -1591,7 +1596,7 @@ impl App {
             ("N, R", "new game, replay the same board"),
             ("Esc", "menu: board size, options, best times"),
             ("F11, Ctrl + and -", "full screen, size of text"),
-            ("", "A green dot marks a number with all its mines flagged: click it."),
+            ("", "A dot marks a number with all its mines flagged: click it."),
             ("", "Your game is saved as you play and comes back when you start the game again."),
         ];
         let lh = 24.0 * s;
