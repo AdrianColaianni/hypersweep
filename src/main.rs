@@ -424,13 +424,13 @@ impl App {
             fingers: vec![],
         };
         if app.load_game().is_some() {
-            app.msg += if app.touch { " New starts a new one." } else { " N starts a new one." };
+            app.msg += if app.touch { " New starts a new game." } else { " N starts a new game." };
         }
         if app.set.first_run {
             app.msg = if app.touch {
-                "Tap any cell to start. After that a tap plants a flag and a hold opens a cell. Help shows all the rules."
+                "Tap any cell to start. Then tap to flag and hold to open. Help lists every control."
             } else {
-                "Point at a cell: the cells that light up are the ones it touches. F1 shows all the rules."
+                "Hover over a cell to highlight its neighbours. F1 lists every control."
             }
             .to_string();
             app.msg_until = get_time() + 20.0;
@@ -517,7 +517,7 @@ impl App {
         self.assisted = head[6] == "1";
         self.fair = Some(head[7] == "1");
         self.first = head[8].parse::<usize>().ok().filter(|&f| f < n);
-        self.msg = "Picked up your last game.".to_string();
+        self.msg = "Resumed the saved game.".to_string();
         self.msg_until = get_time() + 6.0;
         Some(())
     }
@@ -575,9 +575,9 @@ impl App {
         let busy = self.board.status == Status::Playing && self.board.revealed > 0;
         if busy && get_time() > self.confirm_new {
             self.say(if self.touch {
-                "Game in progress. Tap New again to drop it and start a new one."
+                "Tap New again to discard this game."
             } else {
-                "Game in progress. Press N again to drop it and start a new one."
+                "Press N again to discard this game."
             });
             self.confirm_new = get_time() + 4.0;
         } else {
@@ -600,7 +600,7 @@ impl App {
         self.elapsed = 0.0;
         self.new_best = false;
         self.hint = None;
-        self.say("Same board again. Best times do not count on a replay.");
+        self.say("Board restarted. A restarted game sets no best time.");
         self.save_game();
     }
 
@@ -715,7 +715,7 @@ impl App {
                 self.board.reveal(first, &mut out);
                 self.after_move(&out);
                 if self.set.fair && !g.fair {
-                    self.say("No fully logical board found in time. This one may need a guess.");
+                    self.say("No no-guess board found. This board may need a guess.");
                 }
             }
             Err(mpsc::TryRecvError::Disconnected) => self.gen = None,
@@ -742,7 +742,7 @@ impl App {
                     self.assisted = false;
                 } else if was_lost {
                     self.assisted = true;
-                    self.say("Mine undone. This game no longer counts for a best time.");
+                    self.say("Mine undone. This game sets no best time.");
                 }
                 self.save_game();
             }
@@ -755,7 +755,7 @@ impl App {
             return;
         }
         if !self.board.placed || self.board.revealed == 0 {
-            self.say("Open any cell to start. The first one is always safe.");
+            self.say("Open any cell to start. The first cell is always safe.");
             return;
         }
         let d = deduce(&self.board);
@@ -782,19 +782,19 @@ impl App {
         };
         let hidden = |i: &u32| b.state[*i as usize] == HIDDEN;
         let pick = if let Some(i) = near(&mut d.safe.iter().copied().filter(|&i| b.state[i as usize] == FLAGGED)) {
-            Some((i, HintKind::WrongFlag, None, "Hint: this flag is wrong. The cell is safe."))
+            Some((i, HintKind::WrongFlag, None, "Hint: wrong flag. This cell is safe."))
         } else if let Some(i) = near(&mut d.safe.iter().copied().filter(|&i| proof(i as usize, false).is_some())) {
-            let m = "Hint: this cell is safe. The outlined number already has all its mines flagged.";
+            let m = "Hint: safe cell. The outlined number has all its mines flagged.";
             Some((i, HintKind::Safe, proof(i, false), m))
         } else if let Some(i) = near(&mut d.mines.iter().copied().filter(hidden).filter(|&i| proof(i as usize, true).is_some())) {
-            let m = "Hint: this cell is a mine. Every hidden cell around the outlined number must be one.";
+            let m = "Hint: mine. Every hidden neighbour of the outlined number is a mine.";
             Some((i, HintKind::Mine, proof(i, true), m))
         } else if let Some(i) = near(&mut d.safe.iter().copied()) {
-            Some((i, HintKind::Safe, None, "Hint: this cell is safe. It takes two numbers, or mines not yet flagged, to see why."))
+            Some((i, HintKind::Safe, None, "Hint: safe cell. The proof combines several numbers."))
         } else if let Some(i) = near(&mut d.mines.iter().copied().filter(hidden)) {
-            Some((i, HintKind::Mine, None, "Hint: this cell is a mine. It takes two numbers together to see why."))
+            Some((i, HintKind::Mine, None, "Hint: mine. The proof combines several numbers."))
         } else {
-            d.guess.map(|i| (i as usize, HintKind::Guess, None, "No sure move. This cell is the best guess."))
+            d.guess.map(|i| (i as usize, HintKind::Guess, None, "No certain move. This cell is the best guess."))
         };
         match pick {
             Some((i, kind, why, m)) => {
@@ -1306,9 +1306,9 @@ impl App {
             self.set.delta = !self.set.delta;
             self.set.save();
             self.say(if self.set.delta {
-                "Numbers show mines still to find (count minus flags)."
+                "Numbers show mines left to flag."
             } else {
-                "Numbers show the full mine count."
+                "Numbers show all adjacent mines."
             });
         }
         let centre = vec2(screen_width() / 2.0, screen_height() / 2.0);
@@ -1858,7 +1858,7 @@ impl App {
         // Status in the middle.
         let d = b.grid.dims;
         let fair = match self.fair {
-            Some(true) => "  -  no guessing needed",
+            Some(true) => "  -  no guess needed",
             Some(false) => "  -  may need a guess",
             None => "",
         };
@@ -1867,29 +1867,29 @@ impl App {
         let t = fmt_time(self.elapsed);
         // Longest first; the first one that fits is shown.
         let (forms, col) = if self.gen.is_some() {
-            (vec!["Building a board...".to_string(), "Building...".to_string()], GOLD)
+            (vec!["Generating board...".to_string(), "Generating...".to_string()], GOLD)
         } else {
             match b.status {
                 Status::Won => {
                     let note = if self.new_best {
-                        ", a new best!"
+                        ", new best time"
                     } else if self.assisted {
-                        "  (no best time: hint, undo or replay used)"
+                        "  (no best time: hint, undo or restart used)"
                     } else {
                         ""
                     };
-                    let mut v = vec![format!("Cleared in {t}{note}"), format!("Cleared in {t}")];
+                    let mut v = vec![format!("Solved in {t}{note}"), format!("Solved in {t}")];
                     if !touch {
-                        v.insert(0, format!("Cleared in {t}{note}  -  N for a new game"));
+                        v.insert(0, format!("Solved in {t}{note}  -  N: new game"));
                     }
                     (v, GREEN)
                 }
                 Status::Lost if touch => (
-                    vec!["Boom.  Undo takes the move back, New starts a new game".to_string(), "Boom".to_string()],
+                    vec!["Game over.  Undo takes back the last move".to_string(), "Game over".to_string()],
                     RED,
                 ),
                 Status::Lost => (
-                    vec!["Boom.  U takes the move back, N starts a new game".to_string(), "Boom. U undoes".to_string(), "Boom".to_string()],
+                    vec!["Game over.  U: undo   N: new game".to_string(), "Game over.  U: undo".to_string(), "Game over".to_string()],
                     RED,
                 ),
                 Status::Playing => (
@@ -1928,7 +1928,7 @@ impl App {
                         let hid = |j: &&u32| b.state[**j as usize] == HIDDEN;
                         let shared = b.grid.nbrs(o).iter().filter(hid).filter(|&&j| self.pin_hl[j as usize] == 1).count();
                         t += &format!(
-                            "   pinned needs {}, {name} needs {}.  Hidden cells: {} only pinned, {} shared, {} only {name}",
+                            "   pinned needs {}, {name} needs {}.  Hidden neighbours: {} pinned only, {} shared, {} {name} only",
                             need(p),
                             need(o),
                             b.hid_adj[p] as usize - shared,
@@ -1938,7 +1938,7 @@ impl App {
                     }
                     None if num(f) => {
                         t += &format!(
-                            "   {} mine{} around: {} flagged, {} cells hidden",
+                            "   {} adjacent mine{}: {} flagged, {} hidden cells",
                             b.count[f],
                             if b.count[f] == 1 { "" } else { "s" },
                             b.flag_adj[f],
@@ -1955,7 +1955,7 @@ impl App {
             let (text, c) = info.unwrap_or_else(|| {
                 let tip = match b.status {
                     Status::Ready => format!("{size}  -  tap any cell to start"),
-                    _ => "Tap: flag.  Hold: open.  Tap a number: open around it.".to_string(),
+                    _ => "Tap: flag.  Hold: open.  Tap a number: open its neighbours.".to_string(),
                 };
                 (tip, DIM)
             });
@@ -2123,7 +2123,7 @@ impl App {
         y += bh + gap;
         let n: usize = dims.iter().product();
         self.text(&format!("{} cells, {:.1}% mines", n, mines as f32 * 100.0 / n as f32), x, mid(y), 13.0 * s, DIM);
-        if self.button(Rect::new(x + w - 130.0 * s, y, 130.0 * s, bh), "Play custom", false) {
+        if self.button(Rect::new(x + w - 130.0 * s, y, 130.0 * s, bh), "Play", false) {
             self.clip = None;
             self.new_game(dims, mines);
             return;
@@ -2133,7 +2133,7 @@ impl App {
         // Options. A tap anywhere on a line flips it.
         let opts = [
             ("No-guess boards", self.set.fair),
-            ("Numbers count down as you flag", self.set.delta),
+            ("Numbers show mines left to flag", self.set.delta),
             ("Opening animation", self.set.anim),
         ];
         for (k, (l, on)) in opts.iter().enumerate() {
@@ -2152,8 +2152,8 @@ impl App {
         // Two lines of minus, value, plus, name.
         let (hold, scale) = (self.set.hold, self.set.scale);
         let lines = [
-            (format!("{:.2} s", hold), "Hold time to open"),
-            (format!("{:.0}%", scale * 100.0), "Size of text"),
+            (format!("{:.2} s", hold), "Hold delay"),
+            (format!("{:.0}%", scale * 100.0), "Text size"),
         ];
         for (k, (val, name)) in lines.iter().enumerate() {
             let mut step = 0.0;
@@ -2178,8 +2178,8 @@ impl App {
         y += 8.0 * s;
         let half = (w - gap) / 2.0;
         let back = self.button(Rect::new(x, y, half, bh), "Back to game", false);
-        let replay = self.button(Rect::new(x + half + gap, y, half, bh), "Replay this board", false);
-        if self.sheet_end(r, "Hypersweep") || back {
+        let replay = self.button(Rect::new(x + half + gap, y, half, bh), "Restart this board", false);
+        if self.sheet_end(r, "Boards and settings") || back {
             self.screen = Screen::Game;
         } else if replay {
             self.restart();
@@ -2190,32 +2190,36 @@ impl App {
     fn draw_help_touch(&mut self, can_close: bool) {
         let s = self.s;
         const INTRO: [&str; 3] = [
-            "The board is a 4D grid. Each small square grid is one flat slice. The slices sit in a grid of their own: the labels at its edges give each one's z and w.",
-            "A cell touches up to 80 others: the 3x3 block around it in its own slice, and the same 3x3 block in each of the 8 slices around that one.",
-            "Tap an open cell: every cell it touches lights up, one outlined block a slice.",
+            "Each square grid is one slice of the 4D board. Labels above the slices give z, labels to their left give w.",
+            "A number counts the mines among its neighbours: the 3x3 block around it, in its own slice and in each of the 8 slices around that slice.",
+            "Tap an open cell to highlight its neighbours.",
         ];
-        const MOVES: [(&str, &str); 10] = [
-            ("Tap a hidden cell", "plant a flag, or lift it again"),
+        const MOVES: [(&str, &str); 14] = [
+            ("Tap a hidden cell", "flag or unflag it"),
             ("Hold a hidden cell", "open it"),
-            ("Tap a number", "open the cells around it, or flag them if all are mines"),
-            ("Hold a number", "pin it; pin a second to light the cells only it touches"),
-            ("Drag, pinch", "move the board, zoom"),
-            ("Tap a small board", "zoom in on that spot; Fit shows the whole board again"),
-            ("Hint", "a safe cell, a sure mine or a wrong flag, with its proof"),
-            ("Undo", "take a move back, even after a mine"),
-            ("New", "start a new game"),
-            ("Menu", "board size, options, best times, hold time"),
+            ("Tap a number with a dot", "open its unflagged neighbours"),
+            ("Tap any other number", "flag its neighbours that must be mines"),
+            ("Hold a number", "pin it to keep its neighbours highlighted"),
+            ("Hold a second number", "highlight the neighbours only it has"),
+            ("Drag", "move the board"),
+            ("Pinch", "zoom"),
+            ("Tap small cells", "zoom in on them"),
+            ("Fit", "show the whole board"),
+            ("Hint", "show a safe cell, a mine or a wrong flag"),
+            ("Undo", "take back the last move, even a hit mine"),
+            ("New", "start a new board of the same size"),
+            ("Menu", "choose a board and change settings"),
         ];
         const END: [&str; 2] = [
-            "A dot marks a number with all its mines flagged: tap it.",
-            "Your game is saved as you play and comes back when you open the app again.",
+            "A dot marks a number with all its mines flagged.",
+            "Games save automatically and resume at the next launch.",
         ];
         let f = 15.0 * s;
         let (lh, para) = (21.0 * s, 9.0 * s);
         let panel_w = (screen_width() - self.inset[0] - self.inset[2] - 12.0 * s).min(560.0 * s);
         let w = panel_w - 32.0 * s;
         let two = w >= 440.0 * s;
-        let key_w = 150.0 * s;
+        let key_w = 180.0 * s;
         // Text, colour, indent, space above.
         let mut lines: Vec<(String, Color, f32, f32)> = vec![];
         for (k, p) in INTRO.iter().chain(END.iter()).enumerate() {
@@ -2276,7 +2280,7 @@ impl App {
         }
         let s = self.s;
         let row = 38.0 * s;
-        let r = self.panel(600.0 * s, 20.0 * s + row * (PRESETS.len() as f32 + 9.3), "Hypersweep");
+        let r = self.panel(600.0 * s, 20.0 * s + row * (PRESETS.len() as f32 + 9.3), "Boards and settings");
         let (x, w) = (r.x + 20.0 * s, r.w - 40.0 * s);
         let mut y = r.y + 56.0 * s;
         let small = 13.0 * s;
@@ -2362,7 +2366,7 @@ impl App {
             small,
             DIM,
         );
-        if self.button(Rect::new(x + w - 110.0 * s, y, 110.0 * s, bh), "Play custom", false) {
+        if self.button(Rect::new(x + w - 110.0 * s, y, 110.0 * s, bh), "Play", false) {
             self.new_game(dims, mines);
             return;
         }
@@ -2370,8 +2374,8 @@ impl App {
 
         // Options.
         let opts = [
-            ("No-guess boards: logic alone can always clear them", self.set.fair),
-            ("Numbers show mines still to find (count minus flags)", self.set.delta),
+            ("No-guess boards: always solvable by logic", self.set.fair),
+            ("Numbers show mines left to flag", self.set.delta),
             ("Opening animation", self.set.anim),
         ];
         for (k, (l, on)) in opts.iter().enumerate() {
@@ -2388,7 +2392,7 @@ impl App {
             }
             y += row - 4.0 * s;
         }
-        self.text("Size of text and buttons", x + 3.0 * bh + 46.0 * s, y + bh / 2.0 + 5.0 * s, 15.0 * s, TEXT);
+        self.text("Text and button size", x + 3.0 * bh + 46.0 * s, y + bh / 2.0 + 5.0 * s, 15.0 * s, TEXT);
         let mut sc = self.set.scale;
         if self.button(Rect::new(x, y, bh, bh), "-", false) {
             sc -= 0.1;
@@ -2407,7 +2411,7 @@ impl App {
         if self.button(Rect::new(x, y, half, bh), "Back to game (Esc)", false) {
             self.screen = Screen::Game;
         }
-        if self.button(Rect::new(x + half + 5.0 * s, y, half, bh), "Replay this board (R)", false) {
+        if self.button(Rect::new(x + half + 5.0 * s, y, half, bh), "Restart this board (R)", false) {
             self.restart();
             self.screen = Screen::Game;
         }
@@ -2421,32 +2425,33 @@ impl App {
             return self.draw_help_touch(can_close);
         }
         let s = self.s;
-        const LINES: [(&str, &str); 25] = [
-            ("", "The board is a 4D grid. Each small square grid is one flat slice."),
-            ("", "Slices sit side by side along z, and in rows along w."),
-            ("", "A cell touches up to 80 others: the 3x3 block around it in its own"),
-            ("", "slice, and the same 3x3 block in each of the 8 slices around that one."),
-            ("", "Point at a cell: every cell it touches lights up, one outlined block a slice."),
+        const LINES: [(&str, &str); 26] = [
+            ("", "Each square grid is one slice of the 4D board."),
+            ("", "Labels above the slices give z, labels to their left give w."),
+            ("", "A number counts the mines among its neighbours: the 3x3 block around it,"),
+            ("", "in its own slice and in each of the 8 slices around that slice."),
+            ("", "Hover over a cell to highlight its neighbours."),
             ("", ""),
             ("Left click", "open a cell"),
-            ("Right click", "flag a mine"),
-            ("Left click a number", "open the cells around it, or flag them if all are mines"),
-            ("Right click a number", "flag the cells around it, if all must be mines"),
-            ("Middle click or P", "pin a number; pin a second to light the cells only it touches"),
-            ("Hold Shift", "fade every cell the cursor does not touch"),
+            ("Right click", "flag or unflag a cell"),
+            ("Left click a number with a dot", "open its unflagged neighbours"),
+            ("Left click any other number", "flag its neighbours that must be mines"),
+            ("Middle click or P", "pin a number to keep its neighbours highlighted"),
+            ("Pin a second number", "highlight the neighbours only it has"),
+            ("Hold Shift", "dim every cell but the cursor's neighbours"),
             ("Wheel, + and -", "zoom"),
             ("Drag", "move the board"),
             ("Z or Home", "fit the board to the window"),
-            ("Arrows, then WASD", "move the cursor in x/y, then z/w"),
-            ("Space, F", "open, flag at the cursor"),
-            ("H", "hint: a safe cell, a sure mine or a wrong flag, with its proof"),
-            ("U or Ctrl+Z", "undo, even after a mine"),
-            ("C", "numbers show mines left to find / full counts"),
-            ("N, R", "new game, replay the same board"),
-            ("Esc", "menu: board size, options, best times"),
-            ("F11, Ctrl + and -", "full screen, size of text"),
-            ("", "A dot marks a number with all its mines flagged: click it."),
-            ("", "Your game is saved as you play and comes back when you start the game again."),
+            ("Arrows, W A S D", "move the cursor along x and y, along z and w"),
+            ("Space, F", "open, flag the cell at the cursor"),
+            ("H", "show a safe cell, a mine or a wrong flag"),
+            ("U or Ctrl+Z", "take back the last move, even a hit mine"),
+            ("C", "switch numbers between all mines and mines left to flag"),
+            ("N, R", "new game, restart this board"),
+            ("Esc", "choose a board and change settings"),
+            ("F11, Ctrl + and -", "full screen, text size"),
+            ("", "A dot marks a number with all its mines flagged."),
+            ("", "Games save automatically and resume at the next launch."),
         ];
         let lh = 24.0 * s;
         let r = self.panel(680.0 * s, 70.0 * s + lh * LINES.len() as f32, "How to play");
@@ -2456,7 +2461,7 @@ impl App {
                 self.text(v, r.x + 20.0 * s, y, 15.0 * s, TEXT);
             } else {
                 self.text(k, r.x + 20.0 * s, y, 15.0 * s, GOLD);
-                self.text(v, r.x + 220.0 * s, y, 15.0 * s, TEXT);
+                self.text(v, r.x + 250.0 * s, y, 15.0 * s, TEXT);
             }
             y += lh;
         }
