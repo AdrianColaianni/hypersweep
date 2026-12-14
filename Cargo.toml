@@ -1,6 +1,6 @@
 [package]
 name = "hypersweep"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 
 # The Android build: the game as a shared library. Empty on other systems.

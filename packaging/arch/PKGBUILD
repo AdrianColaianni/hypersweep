@@ -1,7 +1,7 @@
 # Builds Hypersweep from the newest commit on GitHub.
 # The repo is private, so the machine needs an SSH key that GitHub accepts.
 pkgname=hypersweep-git
-pkgver=0
+pkgver=r7.778aa45
 pkgrel=1
 pkgdesc="Minesweeper on a 4D grid"
 arch=('x86_64')

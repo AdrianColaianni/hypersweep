@@ -21,7 +21,7 @@ makepkg -si
 
 ```sh
 packaging/android/build.sh
-adb install -r target/android/hypersweep-0.1.0.apk
+adb install -r target/android/hypersweep-1.0.0.apk
 ```
 
 A tap plants a flag and a hold opens a cell. `packaging/android/README.md` lists the packages the build needs.
