@@ -1,4 +1,5 @@
 mod board;
+mod plat;
 mod solver;
 
 use board::*;
@@ -38,7 +39,10 @@ const HID_BOTH: Color = rgb(0x9b86bd);
 const REV_PIN: Color = rgb(0x40362f);
 const REV_BOTH: Color = rgb(0x3d3358);
 const BLOCK: Color = rgb(0x9ccfd8);
-const PIN: Color = rgb(0xf6c177);
+const PIN: Color = rgb(0xebbcba);
+const PIN2: Color = rgb(0x9ccfd8);
+const HID_PIN2: Color = rgb(0x73899a);
+const REV_PIN2: Color = rgb(0x323847);
 const DOT: Color = rgb(0x3e8fb0);
 const PRESSED: Color = rgb(0x2a273f);
 const TEXT: Color = rgb(0xe0def4);
@@ -114,6 +118,52 @@ struct Press {
     drag: bool,
 }
 
+/// One finger on the screen.
+struct Touch {
+    id: u64,
+    start: Vec2,
+    pos: Vec2,
+    t0: f64,
+    /// When the finger last moved.
+    moved_at: f64,
+    /// The cell under the finger when it came down.
+    cell: Option<usize>,
+    /// It came down on the board, not on a bar or a panel.
+    board: bool,
+    drag: bool,
+    /// The hold time ran out, so lifting the finger does nothing more.
+    fired: bool,
+}
+
+/// Two fingers on the board.
+struct Pinch {
+    ids: (u64, u64),
+    zoom: f32,
+    dist: f32,
+    /// The board point, in cells, that sat between the fingers at the start.
+    anchor: Vec2,
+}
+
+/// A short zoom that keeps one board point under one screen point.
+struct Glide {
+    at: Vec2,
+    anchor: Vec2,
+    from: f32,
+    to: f32,
+    t0: f64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Hold {
+    Open,
+    Pin,
+}
+
+/// Cells smaller than this many dp are too small for a finger: a tap zooms in first.
+const MIN_TAP: f32 = 24.0;
+/// The cell size a tap on a small board zooms to, in dp.
+const TAP_ZOOM: f32 = 44.0;
+
 struct Settings {
     dims: [usize; 4],
     mines: usize,
@@ -121,6 +171,8 @@ struct Settings {
     delta: bool,
     anim: bool,
     scale: f32,
+    /// Seconds a finger must rest on a cell to open it.
+    hold: f32,
     best: HashMap<String, f32>,
     /// Test runs must not touch the player's files.
     readonly: bool,
@@ -128,12 +180,7 @@ struct Settings {
 }
 
 fn config_path() -> std::path::PathBuf {
-    let base = std::env::var("XDG_CONFIG_HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"));
-    base.join("hypersweep").join("config")
+    plat::data_dir().join("config")
 }
 
 impl Settings {
@@ -145,8 +192,9 @@ impl Settings {
             delta: true,
             anim: true,
             scale: 1.0,
+            hold: 0.35,
             best: HashMap::new(),
-            readonly: std::env::args().any(|a| ["--shot", "--preset", "--dims", "--bench", "--secs"].contains(&a.as_str())),
+            readonly: std::env::args().any(|a| ["--shot", "--preset", "--dims", "--bench", "--secs", "--touches"].contains(&a.as_str())),
             first_run: false,
         };
         let Ok(text) = std::fs::read_to_string(config_path()) else {
@@ -167,6 +215,7 @@ impl Settings {
                 "delta" => s.delta = v == "1",
                 "anim" => s.anim = v == "1",
                 "scale" => s.scale = v.parse::<f32>().ok().filter(|x| x.is_finite()).unwrap_or(1.0).clamp(0.5, 3.0),
+                "hold" => s.hold = v.parse::<f32>().ok().filter(|x| x.is_finite()).unwrap_or(0.35).clamp(0.15, 0.8),
                 _ => {
                     let t = v.parse::<f32>().ok().filter(|t| t.is_finite() && *t >= 0.0);
                     if let (Some(key), Some(t)) = (k.strip_prefix("best."), t) {
@@ -185,8 +234,8 @@ impl Settings {
         }
         let d = self.dims;
         let mut out = format!(
-            "dims={}x{}x{}x{}\nmines={}\nfair={}\ndelta={}\nanim={}\nscale={}\n",
-            d[0], d[1], d[2], d[3], self.mines, self.fair as u8, self.delta as u8, self.anim as u8, self.scale
+            "dims={}x{}x{}x{}\nmines={}\nfair={}\ndelta={}\nanim={}\nscale={}\nhold={}\n",
+            d[0], d[1], d[2], d[3], self.mines, self.fair as u8, self.delta as u8, self.anim as u8, self.scale, self.hold
         );
         let mut keys: Vec<_> = self.best.iter().collect();
         keys.sort_by(|a, b| a.0.cmp(b.0));
@@ -253,8 +302,11 @@ struct App {
     mouse_focus: bool,
     /// A cell pinned for comparing its neighbours with those of the cell in focus.
     pin: Option<usize>,
-    pin_hl: Vec<bool>,
-    pin_for: Option<usize>,
+    /// A second pinned cell. Only its neighbours that the first pin does not touch light up.
+    pin2: Option<usize>,
+    /// Per cell: 1 if the first pin touches it, 2 if only the second does.
+    pin_hl: Vec<u8>,
+    pin_for: (Option<usize>, Option<usize>),
     /// A second "new game" before this time drops a game in progress.
     confirm_new: f64,
     msg: String,
@@ -265,6 +317,40 @@ struct App {
     quit: bool,
     frame_ms: f32,
     show_perf: bool,
+
+    /// Phone controls and layout: tap to flag, hold to open.
+    touch: bool,
+    /// Screen pixels per dp, before the player's own scale.
+    density: f32,
+    /// Pixels at the left, top, right and bottom that system bars or a camera hole cover.
+    inset: [f32; 4],
+    /// A click or a finished tap this frame, for the buttons.
+    tap: Option<Vec2>,
+    /// Where the mouse is, or where a finger rests.
+    hover: Option<Vec2>,
+    /// Buttons outside this box do not react. Set while a panel that scrolls is drawn.
+    clip: Option<Rect>,
+    finger: Option<Touch>,
+    pinch: Option<Pinch>,
+    glide: Option<Glide>,
+    /// Speed the view or a panel keeps after a flick, in pixels a second.
+    fling: Vec2,
+    vel: Vec2,
+    scroll: f32,
+    scroll_max: f32,
+    shown: Screen,
+    /// The app was in the background last frame.
+    away: bool,
+    /// Slices run down the screen along z and across along w, not the other way.
+    flip: bool,
+    /// Density and insets come from the command line, not the system.
+    fixed: bool,
+    /// Test fingers: time, 'd' down or move or 'u' up, id, place.
+    script: Vec<(f64, char, u64, Vec2)>,
+    script_t0: Option<f64>,
+    script_down: Vec<(u64, Vec2)>,
+    /// The fingers on a phone's screen now: id and place.
+    fingers: Vec<(u64, Vec2)>,
 }
 
 impl App {
@@ -303,8 +389,9 @@ impl App {
             first: None,
             mouse_focus: true,
             pin: None,
-            pin_hl: vec![false; n],
-            pin_for: None,
+            pin2: None,
+            pin_hl: vec![0; n],
+            pin_for: (None, None),
             confirm_new: 0.0,
             msg: String::new(),
             msg_until: 0.0,
@@ -314,10 +401,38 @@ impl App {
             quit: false,
             frame_ms: 0.0,
             show_perf: false,
+            touch: plat::ANDROID || std::env::args().any(|a| a == "--touch") || std::env::var_os("HYPERSWEEP_TOUCH").is_some(),
+            density: 1.0,
+            inset: [0.0; 4],
+            tap: None,
+            hover: None,
+            clip: None,
+            finger: None,
+            pinch: None,
+            glide: None,
+            fling: Vec2::ZERO,
+            vel: Vec2::ZERO,
+            scroll: 0.0,
+            scroll_max: 0.0,
+            shown: Screen::Game,
+            away: false,
+            flip: false,
+            fixed: false,
+            script: vec![],
+            script_t0: None,
+            script_down: vec![],
+            fingers: vec![],
         };
-        app.load_game();
+        if app.load_game().is_some() {
+            app.msg += if app.touch { " New starts a new one." } else { " N starts a new one." };
+        }
         if app.set.first_run {
-            app.msg = "Point at a cell: the cells that light up are the ones it touches. F1 shows all the rules.".to_string();
+            app.msg = if app.touch {
+                "Tap any cell to start. After that a tap plants a flag and a hold opens a cell. Help shows all the rules."
+            } else {
+                "Point at a cell: the cells that light up are the ones it touches. F1 shows all the rules."
+            }
+            .to_string();
             app.msg_until = get_time() + 20.0;
         }
         app
@@ -397,12 +512,12 @@ impl App {
         self.custom = (dims, self.board.mines);
         self.anim = vec![0.0; n];
         self.hl = vec![false; n];
-        self.pin_hl = vec![false; n];
+        self.pin_hl = vec![0; n];
         self.elapsed = elapsed;
         self.assisted = head[6] == "1";
         self.fair = Some(head[7] == "1");
         self.first = head[8].parse::<usize>().ok().filter(|&f| f < n);
-        self.msg = "Picked up your last game. N starts a new one.".to_string();
+        self.msg = "Picked up your last game.".to_string();
         self.msg_until = get_time() + 6.0;
         Some(())
     }
@@ -423,8 +538,9 @@ impl App {
         self.hl = vec![false; n];
         self.hl_for = None;
         self.pin = None;
-        self.pin_hl = vec![false; n];
-        self.pin_for = None;
+        self.pin2 = None;
+        self.pin_hl = vec![0; n];
+        self.pin_for = (None, None);
         self.first = None;
         self.confirm_new = 0.0;
         self.gen = None;
@@ -435,6 +551,14 @@ impl App {
         self.new_best = false;
         self.hint = None;
         self.press = None;
+        self.finger = None;
+        self.pinch = None;
+        self.glide = None;
+        self.fling = Vec2::ZERO;
+        if self.touch {
+            // No pointer rests on a phone, so nothing should stay lit.
+            self.focus = None;
+        }
         self.msg_until = 0.0;
         self.screen = Screen::Game;
         if (dims, mines) != (self.set.dims, self.set.mines) {
@@ -450,7 +574,11 @@ impl App {
     fn ask_new(&mut self) {
         let busy = self.board.status == Status::Playing && self.board.revealed > 0;
         if busy && get_time() > self.confirm_new {
-            self.say("Game in progress. Press N again to drop it and start a new one.");
+            self.say(if self.touch {
+                "Game in progress. Tap New again to drop it and start a new one."
+            } else {
+                "Game in progress. Press N again to drop it and start a new one."
+            });
             self.confirm_new = get_time() + 4.0;
         } else {
             self.new_game(self.set.dims, self.set.mines);
@@ -627,7 +755,7 @@ impl App {
             return;
         }
         if !self.board.placed || self.board.revealed == 0 {
-            self.say("Open any cell to start. The first click is always safe.");
+            self.say("Open any cell to start. The first one is always safe.");
             return;
         }
         let d = deduce(&self.board);
@@ -675,6 +803,14 @@ impl App {
                 self.assisted = true;
                 self.say(m);
                 self.ensure_visible(i);
+                if self.touch && self.zoom < MIN_TAP * self.s {
+                    // Too small to see on a phone: zoom in on the hinted cell.
+                    let at = self.cell_pos(i) + Vec2::splat(self.zoom / 2.0);
+                    let anchor = (at - self.off) / self.zoom;
+                    let mid = vec2(screen_width() / 2.0, (self.top_h() + screen_height() - self.bot_h()) / 2.0);
+                    self.glide = Some(Glide { at: mid, anchor, from: self.zoom, to: self.snap(TAP_ZOOM * self.s), t0: get_time() });
+                    self.auto_fit = false;
+                }
                 self.save_game();
             }
             None => self.say("No hint found."),
@@ -683,16 +819,59 @@ impl App {
 
     // ---------- view ----------
 
+    /// A phone held upright: too narrow for every button in one row.
+    fn narrow(&self) -> bool {
+        self.touch && screen_height() > screen_width() && screen_width() - self.inset[0] - self.inset[2] < 600.0 * self.s
+    }
+
     fn top_h(&self) -> f32 {
-        46.0 * self.s
+        if self.touch {
+            self.inset[1] + 52.0 * self.s
+        } else {
+            46.0 * self.s
+        }
     }
     fn bot_h(&self) -> f32 {
-        28.0 * self.s
+        if self.narrow() {
+            // Two lines of text over a row of buttons.
+            self.inset[3] + 96.0 * self.s
+        } else if self.touch {
+            self.inset[3] + 30.0 * self.s
+        } else {
+            28.0 * self.s
+        }
     }
 
     fn world(&self) -> Vec2 {
-        let [x, y, z, w] = self.board.grid.dims.map(|d| d as f32);
+        let [x, y, mut z, mut w] = self.board.grid.dims.map(|d| d as f32);
+        if self.flip {
+            (z, w) = (w, z);
+        }
         vec2(z * x + (z - 1.0) * GAP, w * y + (w - 1.0) * GAP)
+    }
+
+    /// Left and top margins of the board at full view, and the room left for it.
+    fn area(&self) -> (f32, f32, f32, f32) {
+        let s = self.s;
+        let (mut lm, tm, mut m) = (40.0 * s, 26.0 * s, 14.0 * s);
+        if self.touch {
+            (lm, m) = (28.0 * s + self.inset[0], 8.0 * s);
+        }
+        let aw = screen_width() - lm - m - self.inset[2];
+        let ah = screen_height() - self.top_h() - self.bot_h() - tm - m;
+        (lm, tm, aw, ah)
+    }
+
+    /// On an upright phone a board with more z than w fits better with z down the screen.
+    fn pick_flip(&mut self) {
+        let [x, y, z, w] = self.board.grid.dims.map(|d| d as f32);
+        let (_, _, aw, ah) = self.area();
+        let fit = |a: f32, b: f32| (aw / (a * x + (a - 1.0) * GAP)).min(ah / (b * y + (b - 1.0) * GAP));
+        let want = self.touch && fit(w, z) > fit(z, w) * 1.15;
+        if want != self.flip {
+            self.flip = want;
+            self.auto_fit = true;
+        }
     }
 
     fn snap(&self, z: f32) -> f32 {
@@ -702,9 +881,7 @@ impl App {
 
     fn fit(&mut self) {
         let s = self.s;
-        let (lm, tm, m) = (40.0 * s, 26.0 * s, 14.0 * s);
-        let aw = screen_width() - lm - m;
-        let ah = screen_height() - self.top_h() - self.bot_h() - tm - m;
+        let (lm, tm, aw, ah) = self.area();
         let wd = self.world();
         self.zoom = self.snap((aw / wd.x).min(ah / wd.y).min(110.0 * s).max(1.0));
         self.off = vec2(
@@ -733,17 +910,18 @@ impl App {
     fn clamp_view(&mut self) {
         let wd = self.world() * self.zoom;
         let keep = 60.0 * self.s;
-        self.off.x = self.off.x.min(screen_width() - keep).max(keep - wd.x);
+        self.off.x = self.off.x.min(screen_width() - self.inset[2] - keep).max(self.inset[0] + keep - wd.x);
         self.off.y = self.off.y.min(screen_height() - self.bot_h() - keep).max(self.top_h() + keep - wd.y);
     }
 
     fn cell_pos(&self, i: usize) -> Vec2 {
         let d = self.board.grid.dims;
         let c = self.board.grid.coords(i);
+        let (col, row) = if self.flip { (c[3], c[2]) } else { (c[2], c[3]) };
         self.off
             + vec2(
-                c[2] as f32 * (d[0] as f32 + GAP) + c[0] as f32,
-                c[3] as f32 * (d[1] as f32 + GAP) + c[1] as f32,
+                col as f32 * (d[0] as f32 + GAP) + c[0] as f32,
+                row as f32 * (d[1] as f32 + GAP) + c[1] as f32,
             ) * self.zoom
     }
 
@@ -756,7 +934,7 @@ impl App {
         let (sx, sy) = (d[0] as f32 + GAP, d[1] as f32 + GAP);
         let (z, w) = ((u.x / sx).floor(), (u.y / sy).floor());
         let (x, y) = ((u.x - z * sx).floor() as usize, (u.y - w * sy).floor() as usize);
-        let (z, w) = (z as usize, w as usize);
+        let (z, w) = if self.flip { (w as usize, z as usize) } else { (z as usize, w as usize) };
         (x < d[0] && y < d[1] && z < d[2] && w < d[3]).then(|| self.board.grid.index([x, y, z, w]))
     }
 
@@ -825,9 +1003,242 @@ impl App {
         }
     }
 
+    /// Reads the mouse or the fingers into `tap` and `hover`, and runs the touch gestures.
+    fn pointers(&mut self) {
+        self.tap = None;
+        let m = Vec2::from(mouse_position());
+        if !self.touch {
+            self.hover = Some(m);
+            if is_mouse_button_pressed(MouseButton::Left) {
+                self.tap = Some(m);
+            }
+            return;
+        }
+        // macroquad ends every touch when the app leaves the screen. That must not count as a tap.
+        let here = plat::foreground();
+        if !here || self.away {
+            self.away = !here;
+            self.finger = None;
+            self.pinch = None;
+            self.fingers.clear();
+            plat::take_touches();
+            return;
+        }
+        let (mut down, mut ended) = (vec![], vec![]);
+        if !self.script.is_empty() || !self.script_down.is_empty() {
+            let now = self.script_t0.map_or(-1.0, |t| get_time() - t);
+            while self.script.first().map_or(false, |e| e.0 <= now) {
+                let (_, kind, id, pos) = self.script.remove(0);
+                self.script_down.retain(|d| d.0 != id);
+                if kind == 'u' {
+                    ended.push((id, pos));
+                } else {
+                    self.script_down.push((id, pos));
+                }
+            }
+            down = self.script_down.clone();
+        } else if plat::ANDROID {
+            for (kind, id, x, y) in plat::take_touches() {
+                let pos = vec2(x, y);
+                self.fingers.retain(|f| f.0 != id && kind != 3);
+                match kind {
+                    0 | 1 => self.fingers.push((id, pos)),
+                    2 => ended.push((id, pos)),
+                    // The system took the fingers away. That is no tap.
+                    _ => {}
+                }
+            }
+            down = self.fingers.clone();
+        } else {
+            for t in touches() {
+                match t.phase {
+                    TouchPhase::Ended => ended.push((t.id, t.position)),
+                    TouchPhase::Cancelled => {}
+                    _ => down.push((t.id, t.position)),
+                }
+            }
+            // On a desktop the left mouse button stands in for one finger.
+            if !plat::ANDROID && down.is_empty() && ended.is_empty() {
+                if is_mouse_button_down(MouseButton::Left) {
+                    down.push((0, m));
+                } else if is_mouse_button_released(MouseButton::Left) {
+                    ended.push((0, m));
+                }
+            }
+        }
+        down.sort_by_key(|d| d.0);
+        self.gestures(&down, &ended);
+        self.hover = self.finger.as_ref().filter(|f| !f.drag && !f.board).map(|f| f.pos);
+    }
+
+    /// What a held finger does to a cell, if anything.
+    fn hold_kind(&self, c: usize) -> Option<Hold> {
+        let b = &self.board;
+        if self.zoom < MIN_TAP * self.s || self.gen.is_some() {
+            return None;
+        }
+        match b.state[c] {
+            HIDDEN if !b.over() => Some(Hold::Open),
+            REVEALED if b.count[c] > 0 => Some(Hold::Pin),
+            _ => None,
+        }
+    }
+
+    /// A tap on the board. It flags a hidden cell, works a number, and lights what an open cell touches.
+    fn board_tap(&mut self, cell: Option<usize>, at: Vec2) {
+        if self.zoom < MIN_TAP * self.s {
+            // Too small to hit the right cell: zoom in on the spot.
+            self.glide = Some(Glide {
+                at,
+                anchor: (at - self.off) / self.zoom,
+                from: self.zoom,
+                to: self.snap(TAP_ZOOM * self.s),
+                t0: get_time(),
+            });
+            self.auto_fit = false;
+            return;
+        }
+        let Some(c) = cell else {
+            self.focus = None;
+            return;
+        };
+        let before = (self.board.revealed, self.board.flags, self.gen.is_some());
+        match self.board.state[c] {
+            REVEALED => {
+                if self.board.count[c] > 0 {
+                    self.act_reveal(c);
+                }
+                let acted = before != (self.board.revealed, self.board.flags, self.gen.is_some());
+                // A second tap that does nothing puts the light out.
+                self.focus = if self.focus == Some(c) && !acted { None } else { Some(c) };
+            }
+            // Nothing to flag yet, so the first tap opens.
+            _ if !self.board.placed => self.act_reveal(c),
+            _ => self.act_flag(c),
+        }
+    }
+
+    /// One finger taps, holds or drags. Two fingers zoom and move the board.
+    fn gestures(&mut self, down: &[(u64, Vec2)], ended: &[(u64, Vec2)]) {
+        let now = get_time();
+        let s = self.s;
+        let game = self.screen == Screen::Game;
+        let (top, bot) = (self.top_h(), screen_height() - self.bot_h());
+        let on_board = |p: Vec2| game && p.y > top && p.y < bot;
+        if down.len() >= 2 {
+            let ((ia, a), (ib, b)) = (down[0], down[1]);
+            let (mid, dist) = ((a + b) / 2.0, (a - b).length().max(1.0));
+            self.finger = None;
+            self.fling = Vec2::ZERO;
+            self.glide = None;
+            match &self.pinch {
+                Some(p) if p.ids == (ia, ib) => {
+                    if p.dist > 0.0 {
+                        let hi = self.snap(128.0 * s);
+                        // No smaller than the whole board in view.
+                        let (_, _, aw, ah) = self.area();
+                        let wd = self.world();
+                        let lo = self.snap((aw / wd.x).min(ah / wd.y).max(1.0)).min(p.zoom).min(hi);
+                        let z = self.snap((p.zoom * dist / p.dist).clamp(lo, hi));
+                        self.off = (mid - p.anchor * z).round();
+                        self.zoom = z;
+                        self.auto_fit = false;
+                    }
+                }
+                _ => {
+                    // A distance of zero marks a pinch that began off the board and does nothing.
+                    let dist = if on_board(a) && on_board(b) { dist } else { 0.0 };
+                    self.pinch = Some(Pinch { ids: (ia, ib), zoom: self.zoom, dist, anchor: (mid - self.off) / self.zoom });
+                }
+            }
+            return;
+        }
+        if let Some(p) = self.pinch.take() {
+            // The finger left on the screen goes on moving the board.
+            if let Some(&(id, pos)) = down.first() {
+                self.vel = Vec2::ZERO;
+                self.finger = Some(Touch { id, start: pos, pos, t0: now, moved_at: now, cell: None, board: p.dist > 0.0, drag: true, fired: true });
+            }
+            return;
+        }
+        let Some(mut f) = self.finger.take() else {
+            if let Some(&(id, pos)) = down.first() {
+                let board = on_board(pos);
+                self.fling = Vec2::ZERO;
+                self.vel = Vec2::ZERO;
+                self.glide = None;
+                let cell = if board { self.cell_at(pos) } else { None };
+                self.finger = Some(Touch { id, start: pos, pos, t0: now, moved_at: now, cell, board, drag: false, fired: false });
+            } else if let Some(&(_, pos)) = ended.first() {
+                // Down and up between two frames.
+                self.tap = Some(pos);
+                if on_board(pos) {
+                    self.board_tap(self.cell_at(pos), pos);
+                }
+            }
+            return;
+        };
+        let Some(&(_, pos)) = down.iter().find(|d| d.0 == f.id) else {
+            // The finger is gone. With no "ended" the system took the touch away, and nothing happens.
+            if ended.iter().any(|e| e.0 == f.id) {
+                if f.drag {
+                    if now - f.moved_at < 0.1 && self.vel.length() > 200.0 * s {
+                        if f.board {
+                            self.fling = self.vel;
+                        } else if !game {
+                            self.fling = vec2(0.0, self.vel.y);
+                        }
+                    }
+                } else if !f.fired {
+                    self.tap = Some(f.start);
+                    // A finger that rested past the hold time with nothing to open is no tap,
+                    // but it still zooms a small board.
+                    let quick = now - f.t0 < self.set.hold as f64 || self.zoom < MIN_TAP * s;
+                    if f.board && game && quick {
+                        self.board_tap(f.cell, f.start);
+                    }
+                }
+            }
+            return;
+        };
+        let d = pos - f.pos;
+        // Big cells give a held finger more room to shake.
+        let slop = if f.board { (12.0 * s).max((0.3 * self.zoom).min(22.0 * s)) } else { 10.0 * s };
+        if !f.drag && !f.fired && (pos - f.start).length() > slop {
+            f.drag = true;
+        }
+        if f.drag {
+            if f.board {
+                self.off += d;
+                self.auto_fit = false;
+            } else if !game {
+                self.scroll -= d.y;
+            }
+            let dt = (now - self.last_frame) as f32;
+            if d != Vec2::ZERO && dt > 0.0 {
+                self.vel = self.vel.lerp(d / dt.max(0.004), 0.6);
+                f.moved_at = now;
+            }
+        } else if !f.fired && f.board && game && now - f.t0 >= self.set.hold as f64 && now - f.t0 < self.set.hold as f64 + 0.25 {
+            // With nothing to do the finger stays live, so it can still drag.
+            if let Some((c, kind)) = f.cell.and_then(|c| self.hold_kind(c).map(|k| (c, k))) {
+                f.fired = true;
+                if kind == Hold::Open {
+                    self.act_reveal(c);
+                } else {
+                    self.toggle_pin(c);
+                    self.focus = Some(c);
+                }
+                plat::haptic();
+            }
+        }
+        f.pos = pos;
+        self.finger = Some(f);
+    }
+
     fn input(&mut self) {
         let ctrl = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl);
-        if is_key_pressed(KeyCode::F11) {
+        if is_key_pressed(KeyCode::F11) && !plat::ANDROID {
             // Not tracked across frames by macroquad, so keep our own flag in `repeat`.
             let on = self.repeat.remove(&KeyCode::F11).is_none();
             if on {
@@ -847,7 +1258,8 @@ impl App {
             self.set.save();
             return;
         }
-        if is_key_pressed(KeyCode::Escape) {
+        // Back on a phone works as Esc does.
+        if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::Back) {
             self.screen = if self.screen == Screen::Game { Screen::Menu } else { Screen::Game };
             self.press = None;
             return;
@@ -871,6 +1283,11 @@ impl App {
             }
         }
         if self.screen != Screen::Game {
+            // The wheel scrolls a panel too tall for the window.
+            let wheel = mouse_wheel().1;
+            if wheel != 0.0 {
+                self.scroll -= wheel.signum() * 60.0 * self.s;
+            }
             return;
         }
 
@@ -912,6 +1329,8 @@ impl App {
             (KeyCode::S, 3, 1),
         ] {
             if self.key_rep(k) {
+                // On a turned board the keys still follow the screen.
+                let axis = if self.flip && axis >= 2 { 5 - axis } else { axis };
                 self.move_focus(axis, dir);
             }
         }
@@ -923,7 +1342,7 @@ impl App {
                 self.act_flag(f);
             }
             if is_key_pressed(KeyCode::P) {
-                self.pin = if self.pin == Some(f) { None } else { Some(f) };
+                self.toggle_pin(f);
             }
         }
 
@@ -933,6 +1352,10 @@ impl App {
         let wheel = mouse_wheel().1;
         if wheel != 0.0 && on_board {
             self.zoom_at(m, if wheel > 0.0 { 1.2 } else { 1.0 / 1.2 });
+        }
+        if self.touch {
+            // Fingers are read in `gestures`.
+            return;
         }
         if m != self.last_mouse {
             self.mouse_focus = true;
@@ -967,7 +1390,7 @@ impl App {
                 if let (false, Some(c)) = (p.drag, p.cell.filter(|&c| on_board && self.cell_at(m) == Some(c))) {
                     match p.button {
                         MouseButton::Left => self.act_reveal(c),
-                        _ => self.pin = if self.pin == Some(c) { None } else { Some(c) },
+                        _ => self.toggle_pin(c),
                     }
                 }
             } else if !is_mouse_button_down(p.button) {
@@ -996,8 +1419,30 @@ impl App {
         self.text(t, cx - self.tw(t, size) / 2.0, cy + size * 0.36, size, c);
     }
 
+    /// True if a click or a tap landed in the box this frame.
+    fn tapped(&self, r: Rect) -> bool {
+        self.tap.map_or(false, |p| r.contains(p) && self.clip.map_or(true, |c| c.contains(p)))
+    }
+
+    /// Breaks text into lines no wider than `width`.
+    fn wrap(&self, t: &str, size: f32, width: f32) -> Vec<String> {
+        let (mut out, mut line) = (vec![], String::new());
+        for word in t.split(' ').filter(|w| !w.is_empty()) {
+            let longer = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            if !line.is_empty() && self.tw(&longer, size) > width {
+                out.push(std::mem::replace(&mut line, word.to_string()));
+            } else {
+                line = longer;
+            }
+        }
+        if !line.is_empty() {
+            out.push(line);
+        }
+        out
+    }
+
     fn button(&self, r: Rect, label: &str, on: bool) -> bool {
-        let hot = r.contains(Vec2::from(mouse_position()));
+        let hot = self.hover.map_or(false, |p| r.contains(p) && self.clip.map_or(true, |c| c.contains(p)));
         let bg = if on {
             rgb(0x31748f)
         } else if hot {
@@ -1007,7 +1452,7 @@ impl App {
         };
         draw_rectangle(r.x.round(), r.y.round(), r.w.round(), r.h.round(), bg);
         self.ctext(label, r.x + r.w / 2.0, r.y + r.h / 2.0, 15.0 * self.s, TEXT);
-        hot && is_mouse_button_pressed(MouseButton::Left)
+        self.tapped(r)
     }
 
     fn draw_flag(&self, x: f32, y: f32, z: f32, c: Color) {
@@ -1033,6 +1478,26 @@ impl App {
         draw_circle(cx - z * 0.08, cy - z * 0.08, z * 0.06, rgb(0xe0def4));
     }
 
+    /// Middle click or P. The first pins a cell, the second pins another to set against it.
+    /// A click on the first pin clears both; a click on the second clears that one.
+    /// With both set, a click on a third cell makes it the first pin.
+    fn toggle_pin(&mut self, c: usize) {
+        if self.pin.is_none() {
+            self.pin = Some(c);
+        } else if self.pin == Some(c) {
+            self.pin = None;
+            self.pin2 = None;
+        } else if self.pin2 == Some(c) {
+            self.pin2 = None;
+        } else if self.pin2.is_some() {
+            // A third cell starts over as the first pin.
+            self.pin = Some(c);
+            self.pin2 = None;
+        } else {
+            self.pin2 = Some(c);
+        }
+    }
+
     fn draw_board(&mut self) {
         let g = self.board.grid.clone();
         let [dx, dy, dz, dw] = g.dims;
@@ -1050,18 +1515,24 @@ impl App {
             }
             self.hl_for = self.focus;
         }
-        if self.pin_for != self.pin {
-            if let Some(o) = self.pin_for {
+        if self.pin_for != (self.pin, self.pin2) {
+            for o in [self.pin_for.0, self.pin_for.1].into_iter().flatten() {
                 for &j in g.nbrs(o) {
-                    self.pin_hl[j as usize] = false;
+                    self.pin_hl[j as usize] = 0;
                 }
             }
             if let Some(f) = self.pin {
                 for &j in g.nbrs(f) {
-                    self.pin_hl[j as usize] = true;
+                    self.pin_hl[j as usize] = 1;
+                }
+                // The second pin lights only the cells the first has not.
+                for &j in self.pin2.map_or(&[][..], |f2| g.nbrs(f2)) {
+                    if self.pin_hl[j as usize] == 0 && j as usize != f {
+                        self.pin_hl[j as usize] = 2;
+                    }
                 }
             }
-            self.pin_for = self.pin;
+            self.pin_for = (self.pin, self.pin2);
         }
         // Shift fades every cell the cursor does not touch.
         let fade_rest = self.focus.is_some() && (is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift));
@@ -1081,19 +1552,30 @@ impl App {
         // A held left button shows what the click will open.
         let held = self.press.as_ref().filter(|p| p.button == MouseButton::Left && !p.drag).and_then(|p| p.cell);
         let held = held.filter(|&c| self.focus == Some(c) && !b.over());
-        let held_num = held.filter(|&c| b.can_chord(c));
+        let mut held_num = held.filter(|&c| b.can_chord(c));
+        // A finger that rests on a cell: what it will do when the hold time runs out.
+        let resting = self.finger.as_ref().filter(|f| f.board && !f.drag && !f.fired);
+        let resting = resting.and_then(|f| f.cell.and_then(|c| self.hold_kind(c).map(|k| (c, k, f.t0))));
+        let held = if self.touch {
+            held_num = None;
+            resting.filter(|r| r.1 == Hold::Open).map(|r| r.0)
+        } else {
+            held
+        };
         let label = 13.0 * s;
         // Numbers go in a second pass. Mixing them with the cell squares would switch
         // texture on every cell, and each switch costs a GPU draw call.
         let mut texts: Vec<(i32, f32, f32, f32, Color)> = vec![];
 
+        let flip = self.flip;
         for w in 0..dw {
-            let oy = self.off.y + w as f32 * (dy as f32 + GAP) * zm;
-            if oy > bot || oy + dy as f32 * zm < top {
-                continue;
-            }
             for z in 0..dz {
-                let ox = self.off.x + z as f32 * (dx as f32 + GAP) * zm;
+                let (col, row) = if flip { (w, z) } else { (z, w) };
+                let oy = self.off.y + row as f32 * (dy as f32 + GAP) * zm;
+                if oy > bot || oy + dy as f32 * zm < top {
+                    continue;
+                }
+                let ox = self.off.x + col as f32 * (dx as f32 + GAP) * zm;
                 if ox > sw || ox + dx as f32 * zm < 0.0 {
                     continue;
                 }
@@ -1133,9 +1615,10 @@ impl App {
                             if b.exploded == Some(i) { RED } else { rgb(0x7a4358) }
                         } else if open {
                             let c = match (hl, ph) {
-                                (true, true) => REV_BOTH,
-                                (true, false) => REV_HL,
-                                (false, true) => REV_PIN,
+                                (_, 2) => REV_PIN2,
+                                (true, 1) => REV_BOTH,
+                                (true, _) => REV_HL,
+                                (false, 1) => REV_PIN,
                                 _ => REV,
                             };
                             if fade < 1.0 { mix(HID, c, fade) } else { c }
@@ -1143,9 +1626,10 @@ impl App {
                             PRESSED
                         } else {
                             match (hl, ph) {
-                                (true, true) => HID_BOTH,
-                                (true, false) => HID_HL,
-                                (false, true) => HID_PIN,
+                                (_, 2) => HID_PIN2,
+                                (true, 1) => HID_BOTH,
+                                (true, _) => HID_HL,
+                                (false, 1) => HID_PIN,
                                 _ => HID,
                             }
                         };
@@ -1201,35 +1685,37 @@ impl App {
         }
         // Axis labels. They stay at the edge of the view when the board is scrolled.
         let (wpx, hpx) = (dx as f32 * zm, dy as f32 * zm);
+        // Name, count and axis of the slices that run across and down.
+        let (across, down) = if flip { (('w', dw, 3), ('z', dz, 2)) } else { (('z', dz, 2), ('w', dw, 3)) };
         if wpx > 30.0 * s {
             let ly = (self.off.y - label).max(top + label);
-            for z in 0..dz {
+            for z in 0..across.1 {
                 let cx = self.off.x + z as f32 * (dx as f32 + GAP) * zm + wpx / 2.0;
                 if cx < 0.0 || cx > sw {
                     continue;
                 }
-                let t = format!("z{}", z + 1);
+                let t = format!("{}{}", across.0, z + 1);
                 let tw = self.tw(&t, label);
                 if ly > self.off.y - label {
                     draw_rectangle(cx - tw / 2.0 - 4.0 * s, ly - label * 0.75, tw + 8.0 * s, label * 1.5, alpha(BG, 0.85));
                 }
-                let near = fc.map_or(false, |c| c[2].abs_diff(z) <= 1);
+                let near = fc.map_or(false, |c| c[across.2].abs_diff(z) <= 1);
                 self.ctext(&t, cx, ly, label, if near { TEXT } else { DIM });
             }
         }
         if hpx > 16.0 * s {
-            for w in 0..dw {
+            for w in 0..down.1 {
                 let cy = self.off.y + w as f32 * (dy as f32 + GAP) * zm + hpx / 2.0;
                 if cy < top || cy > bot {
                     continue;
                 }
-                let t = format!("w{}", w + 1);
+                let t = format!("{}{}", down.0, w + 1);
                 let tw = self.tw(&t, label);
-                let lx = (self.off.x - tw - 10.0 * s).max(4.0 * s);
+                let lx = (self.off.x - tw - 10.0 * s).max(4.0 * s + self.inset[0]);
                 if lx > self.off.x - tw - 10.0 * s {
                     draw_rectangle(lx - 3.0 * s, cy - label * 0.75, tw + 6.0 * s, label * 1.5, alpha(BG, 0.85));
                 }
-                let near = fc.map_or(false, |c| c[3].abs_diff(w) <= 1);
+                let near = fc.map_or(false, |c| c[down.2].abs_diff(w) <= 1);
                 self.text(&t, lx, cy + label * 0.36, label, if near { TEXT } else { DIM });
             }
         }
@@ -1251,6 +1737,10 @@ impl App {
         if let Some(f) = self.pin {
             let p = self.cell_pos(f).round();
             draw_rectangle_lines(p.x, p.y, zm, zm, line, PIN);
+        }
+        if let Some(f) = self.pin2 {
+            let p = self.cell_pos(f).round();
+            draw_rectangle_lines(p.x, p.y, zm, zm, line, PIN2);
         }
         if let Some(f) = self.focus {
             let p = self.cell_pos(f).round();
@@ -1277,24 +1767,53 @@ impl App {
                 draw_rectangle_lines(p.x, p.y, zm, zm, line, TEXT);
             }
         }
+        // A ring that fills as the hold time runs. It is wider than a fingertip, so it shows.
+        if let Some((c, kind, t0)) = resting {
+            let t = ((get_time() - t0) as f32 / self.set.hold).min(1.0);
+            if t > 0.25 {
+                let p = self.cell_pos(c) + Vec2::splat(zm / 2.0);
+                let (r, th) = ((zm * 0.95).max(40.0 * s), 5.0 * s);
+                let col = if kind == Hold::Open { TEXT } else { PIN };
+                draw_arc(p.x, p.y, 48, r, -90.0, th, 360.0, alpha(col, 0.2));
+                draw_arc(p.x, p.y, 48, r, -90.0, th, 360.0 * (t - 0.25) / 0.75, col);
+            }
+        }
     }
 
     fn draw_bars(&mut self) {
         let s = self.s;
         let (sw, sh, th, bh) = (screen_width(), screen_height(), self.top_h(), self.bot_h());
+        let [il, it, ir, ib] = if self.touch { self.inset } else { [0.0; 4] };
+        let (touch, narrow) = (self.touch, self.narrow());
         draw_rectangle(0.0, 0.0, sw, th, BAR);
         draw_rectangle(0.0, sh - bh, sw, bh, BAR);
+        let (lost, won) = (self.board.status == Status::Lost, self.board.status == Status::Won);
 
-        // Buttons.
-        let mut x = 8.0 * s;
-        let bw = |me: &App, l: &str| me.tw(l, 15.0 * s) + 22.0 * s;
+        // Buttons. A narrow phone keeps the ones used most at the bottom, under the thumb.
+        const NAMES: [&str; 6] = ["Menu", "New", "Hint", "Undo", "Fit", "Help"];
+        let game = self.screen == Screen::Game;
+        let row = th - it;
+        let (pad, gap) = (if touch { 4.0 * s } else { 7.0 * s }, 6.0 * s);
+        let mut x = il + 8.0 * s;
         let mut clicked = None;
-        for (k, l) in ["Menu", "New", "Hint", "Undo", "Fit", "Help"].iter().enumerate() {
-            let w = bw(self, l);
-            if self.button(Rect::new(x, 7.0 * s, w, th - 14.0 * s), l, false) && self.screen == Screen::Game {
+        // On a phone the button that gets the player out of a lost or won game stands out.
+        let on = |k: usize| touch && ((k == 1 && (lost || won)) || (k == 3 && lost));
+        let top: &[usize] = if narrow { &[0, 5] } else { &[0, 1, 2, 3, 4, 5] };
+        for &k in top {
+            let w = self.tw(NAMES[k], 15.0 * s) + if touch { 28.0 } else { 22.0 } * s;
+            if self.button(Rect::new(x, it + pad, w, row - 2.0 * pad), NAMES[k], on(k)) && game {
                 clicked = Some(k);
             }
-            x += w + 6.0 * s;
+            x += w + gap;
+        }
+        if narrow {
+            let w = (sw - il - ir - 16.0 * s - 3.0 * gap) / 4.0;
+            for (j, k) in [3, 2, 4, 1].into_iter().enumerate() {
+                let r = Rect::new(il + 8.0 * s + j as f32 * (w + gap), sh - ib - 52.0 * s, w, 46.0 * s);
+                if self.button(r, NAMES[k], on(k)) && game {
+                    clicked = Some(k);
+                }
+            }
         }
         match clicked {
             Some(0) => self.screen = Screen::Menu,
@@ -1309,14 +1828,15 @@ impl App {
         // Counters on the right.
         let b = &self.board;
         let big = 20.0 * s;
+        let mid = it + row / 2.0;
         let time = fmt_time(self.elapsed);
         let left = format!("{}", b.mines as i64 - b.flags as i64);
-        let tx = sw - 14.0 * s - self.tw(&time, big);
-        self.text(&time, tx, th / 2.0 + big * 0.36, big, TEXT);
-        let lx = tx - 26.0 * s - self.tw(&left, big);
-        self.text(&left, lx, th / 2.0 + big * 0.36, big, TEXT);
+        let tx = sw - ir - 14.0 * s - self.tw(&time, big);
+        self.text(&time, tx, mid + big * 0.36, big, TEXT);
+        let lx = tx - if narrow { 18.0 } else { 26.0 } * s - self.tw(&left, big);
+        self.text(&left, lx, mid + big * 0.36, big, TEXT);
         let ic = 26.0 * s;
-        self.draw_flag(lx - ic - 2.0 * s, (th - ic) / 2.0, ic, RED);
+        self.draw_flag(lx - ic - 2.0 * s, mid - ic / 2.0, ic, RED);
 
         // Status in the middle.
         let d = b.grid.dims;
@@ -1341,8 +1861,16 @@ impl App {
                     } else {
                         ""
                     };
-                    (vec![format!("Cleared in {t}{note}  -  N for a new game"), format!("Cleared in {t}{note}"), format!("Cleared in {t}")], GREEN)
+                    let mut v = vec![format!("Cleared in {t}{note}"), format!("Cleared in {t}")];
+                    if !touch {
+                        v.insert(0, format!("Cleared in {t}{note}  -  N for a new game"));
+                    }
+                    (v, GREEN)
                 }
+                Status::Lost if touch => (
+                    vec!["Boom.  Undo takes the move back, New starts a new game".to_string(), "Boom".to_string()],
+                    RED,
+                ),
                 Status::Lost => (
                     vec!["Boom.  U takes the move back, N starts a new game".to_string(), "Boom. U undoes".to_string(), "Boom".to_string()],
                     RED,
@@ -1351,37 +1879,44 @@ impl App {
                     vec![format!("{size}  -  {left} cells to open{fair}"), format!("{left} cells to open{fair}"), format!("{left} to open")],
                     DIM,
                 ),
-                Status::Ready => (vec![format!("{size}  -  click any cell to start"), size.clone()], DIM),
+                Status::Ready => {
+                    let verb = if touch { "tap" } else { "click" };
+                    (vec![format!("{size}  -  {verb} any cell to start"), size.clone()], DIM)
+                }
             }
         };
-        let room = lx - ic - x - 20.0 * s;
+        let room = lx - ic - x - if narrow { 8.0 } else { 20.0 } * s;
         if let Some(status) = forms.iter().find(|f| self.tw(f, 15.0 * s) < room) {
-            self.ctext(status, x + room / 2.0 + 4.0 * s, th / 2.0, 15.0 * s, col);
+            self.ctext(status, x + room / 2.0 + if narrow { 0.0 } else { 4.0 * s }, mid, 15.0 * s, col);
         }
 
         // Bottom line: a message, or facts about the cell in focus.
         let small = 13.0 * s;
-        let by = sh - bh / 2.0 + small * 0.36;
         let info = if get_time() < self.msg_until {
             Some((self.msg.clone(), GOLD))
+        } else if narrow && (self.gen.is_some() || b.over()) {
+            // The top bar of a narrow phone has no room for the full line.
+            Some((forms[0].clone(), col))
         } else {
             self.focus.map(|f| {
                 let c = b.grid.coords(f);
                 let mut t = format!("x{} y{} z{} w{}", c[0] + 1, c[1] + 1, c[2] + 1, c[3] + 1);
                 let num = |c: usize| b.state[c] == REVEALED && b.count[c] > 0;
                 let need = |c: usize| b.count[c] as i32 - b.flag_adj[c] as i32;
-                match self.pin.filter(|&p| p != f && num(p) && num(f)) {
+                // With two pins the bar sets them against each other, else the pin against the cursor.
+                let (o, name) = self.pin2.map_or((f, "this"), |q| (q, "second"));
+                match self.pin.filter(|&p| p != o && num(p) && num(o)) {
                     // Two numbers side by side: how their hidden cells split.
                     Some(p) => {
                         let hid = |j: &&u32| b.state[**j as usize] == HIDDEN;
-                        let shared = b.grid.nbrs(f).iter().filter(hid).filter(|&&j| self.pin_hl[j as usize]).count();
+                        let shared = b.grid.nbrs(o).iter().filter(hid).filter(|&&j| self.pin_hl[j as usize] == 1).count();
                         t += &format!(
-                            "   pinned needs {}, this needs {}.  Hidden cells: {} only pinned, {} shared, {} only this",
+                            "   pinned needs {}, {name} needs {}.  Hidden cells: {} only pinned, {} shared, {} only {name}",
                             need(p),
-                            need(f),
+                            need(o),
                             b.hid_adj[p] as usize - shared,
                             shared,
-                            b.hid_adj[f] as usize - shared
+                            b.hid_adj[o] as usize - shared
                         );
                     }
                     None if num(f) => {
@@ -1398,19 +1933,310 @@ impl App {
                 (t, TEXT)
             })
         };
+        if narrow {
+            // Two lines over the buttons, centred.
+            let (text, c) = info.unwrap_or_else(|| {
+                let tip = match b.status {
+                    Status::Ready => format!("{size}  -  tap any cell to start"),
+                    _ => "Tap: flag.  Hold: open.  Tap a number: open around it.".to_string(),
+                };
+                (tip, DIM)
+            });
+            let mut lines = self.wrap(&text, small, sw - il - ir - 20.0 * s);
+            if lines.len() > 2 {
+                lines.truncate(2);
+                lines[1] += "...";
+            }
+            let lh = 17.0 * s;
+            let mut y = sh - bh + 21.0 * s - lines.len() as f32 * lh / 2.0 + small * 0.36 + lh / 2.0;
+            for l in &lines {
+                self.text(l, (sw + il - ir - self.tw(l, small)) / 2.0, y, small, c);
+                y += lh;
+            }
+            return;
+        }
+        let by = sh - ib - (bh - ib) / 2.0 + small * 0.36;
         let mut info_w = 0.0;
         if let Some((t, c)) = info {
             info_w = self.tw(&t, small);
-            self.text(&t, 12.0 * s, by, small, c);
+            self.text(&t, il + 12.0 * s, by, small, c);
         }
         let tip = if self.show_perf {
             format!("{:.2} ms/frame  {} fps", self.frame_ms, get_fps())
+        } else if touch {
+            "Tap: flag   Hold: open   Pinch: zoom   Drag: move".to_string()
         } else {
             "Left: open   Right: flag   Wheel: zoom   Drag: move   F1: help".to_string()
         };
         let tipw = self.tw(&tip, small);
-        if 12.0 * s + info_w + 24.0 * s < sw - tipw - 12.0 * s {
-            self.text(&tip, sw - tipw - 12.0 * s, by, small, DIM);
+        if il + 12.0 * s + info_w + 24.0 * s < sw - ir - tipw - 12.0 * s {
+            self.text(&tip, sw - ir - tipw - 12.0 * s, by, small, DIM);
+        }
+    }
+
+    /// A panel for fingers. It fills a narrow screen and scrolls when its content is too tall.
+    /// Returns its box and the y at which the content starts.
+    fn sheet(&mut self, content_h: f32) -> (Rect, f32) {
+        let s = self.s;
+        let [il, it, ir, ib] = self.inset;
+        let (sw, sh) = (screen_width(), screen_height());
+        let dark = if self.board.status == Status::Playing { 0.96 } else { 0.72 };
+        draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.0, 0.0, 0.0, dark));
+        let head = 54.0 * s;
+        let (aw, ah) = (sw - il - ir, sh - it - ib);
+        let w = (aw - 12.0 * s).min(560.0 * s);
+        let h = (content_h + head).min(ah - 12.0 * s);
+        let r = Rect::new((il + (aw - w) / 2.0).round(), (it + (ah - h) / 2.0).round(), w.round(), h.round());
+        self.scroll_max = (content_h + head - r.h).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, self.scroll_max);
+        draw_rectangle(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, FRAME_HL);
+        draw_rectangle(r.x, r.y, r.w, r.h, BAR);
+        self.clip = Some(Rect::new(r.x, r.y + head, r.w, r.h - head));
+        (r, (r.y + head - self.scroll).round())
+    }
+
+    /// Draws the head of a sheet over what scrolled under it. True when its close button is tapped.
+    fn sheet_end(&mut self, r: Rect, title: &str) -> bool {
+        let s = self.s;
+        let (sw, sh) = (screen_width(), screen_height());
+        let head = 54.0 * s;
+        self.clip = None;
+        if self.scroll_max > 0.0 {
+            // Cover what ran past the box.
+            let out = rgb(0x0b0a10);
+            draw_rectangle(0.0, 0.0, sw, r.y, out);
+            draw_rectangle(0.0, r.y + r.h, sw, sh - r.y - r.h, out);
+            draw_rectangle(r.x - 2.0, r.y - 2.0, r.w + 4.0, 2.0, FRAME_HL);
+            draw_rectangle(r.x - 2.0, r.y + r.h, r.w + 4.0, 2.0, FRAME_HL);
+            // A thumb at the right edge shows how far the sheet has moved.
+            let (track, all) = (r.h - head, r.h - head + self.scroll_max);
+            let len = track * track / all;
+            draw_rectangle(r.x + r.w - 4.0 * s, r.y + head + (track - len) * self.scroll / self.scroll_max, 3.0 * s, len, FRAME_HL);
+        }
+        draw_rectangle(r.x, r.y, r.w, head, BAR);
+        if self.scroll > 0.0 {
+            draw_rectangle(r.x, r.y + head - 1.0, r.w, (1.0 * s).max(1.0), FRAME_HL);
+        }
+        self.text(title, r.x + 16.0 * s, r.y + 36.0 * s, 24.0 * s, TEXT);
+        self.button(Rect::new(r.x + r.w - 50.0 * s, r.y + 5.0 * s, 44.0 * s, 44.0 * s), "X", false)
+    }
+
+    fn draw_menu_touch(&mut self) {
+        let s = self.s;
+        let (bh, gap, ph) = (44.0 * s, 8.0 * s, 54.0 * s);
+        let wide = screen_width() - self.inset[0] - self.inset[2] >= 500.0 * s;
+        let cols = if wide { 4 } else { 2 };
+        let rows = (PRESETS.len() as f32 / 2.0).ceil();
+        let content = rows * (ph + gap)
+            + 30.0 * s
+            + (4 / cols) as f32 * (bh + gap)
+            + 2.0 * (bh + gap)
+            + 8.0 * s
+            + 5.0 * (bh + 6.0 * s)
+            + 8.0 * s
+            + bh
+            + 14.0 * s;
+        let (r, mut y) = self.sheet(content);
+        let (x, w) = (r.x + 14.0 * s, r.w - 28.0 * s);
+        let (f, small) = (15.0 * s, 12.0 * s);
+        let mid = |y: f32| y + bh / 2.0 + f * 0.36;
+
+        // Boards, two to a row.
+        let pw = (w - gap) / 2.0;
+        for (k, p) in PRESETS.iter().enumerate() {
+            let rr = Rect::new(x + (k % 2) as f32 * (pw + gap), y + (k / 2) as f32 * (ph + gap), pw, ph);
+            let cur = (p.dims, p.mines) == (self.set.dims, self.set.mines);
+            let go = self.button(rr, "", cur);
+            let d = p.dims;
+            self.text(p.name, rr.x + 10.0 * s, rr.y + 22.0 * s, 16.0 * s, TEXT);
+            let sub = format!("{}x{}x{}x{}, {} mines", d[0], d[1], d[2], d[3], p.mines);
+            self.text(&sub, rr.x + 10.0 * s, rr.y + 42.0 * s, small, if cur { TEXT } else { DIM });
+            if let Some(t) = self.set.best.get(&best_key(p.dims, p.mines, self.set.fair)) {
+                let t = fmt_time(*t as f64);
+                self.text(&t, rr.x + pw - self.tw(&t, 13.0 * s) - 10.0 * s, rr.y + 22.0 * s, 13.0 * s, GOLD);
+            }
+            if go {
+                self.clip = None;
+                self.new_game(p.dims, p.mines);
+                return;
+            }
+        }
+        y += rows * (ph + gap);
+
+        // Custom board.
+        self.text("Custom board", x, y + 19.0 * s, 13.0 * s, DIM);
+        y += 30.0 * s;
+        let (mut dims, mut mines) = self.custom;
+        let iw = (w - gap * (cols - 1) as f32) / cols as f32;
+        for (k, name) in ["x", "y", "z", "w"].iter().enumerate() {
+            let ix = x + (k % cols) as f32 * (iw + gap);
+            let iy = y + (k / cols) as f32 * (bh + gap);
+            self.text(name, ix, mid(iy), f, DIM);
+            let (minus, plus) = (ix + 16.0 * s, ix + iw - bh);
+            if self.button(Rect::new(minus, iy, bh, bh), "-", false) && dims[k] > 1 {
+                dims[k] -= 1;
+            }
+            self.ctext(&dims[k].to_string(), (minus + bh + plus) / 2.0, iy + bh / 2.0, f, TEXT);
+            if self.button(Rect::new(plus, iy, bh, bh), "+", false) && dims[k] < MAX_SIDE {
+                let mut d = dims;
+                d[k] += 1;
+                if d.iter().product::<usize>() <= MAX_CELLS {
+                    dims = d;
+                }
+            }
+        }
+        y += (4 / cols) as f32 * (bh + gap);
+        self.text("mines", x, mid(y), f, DIM);
+        let mut m = mines as i64;
+        let big = 54.0 * s;
+        let spots = [
+            ("-10", -10i64, x + 50.0 * s, big),
+            ("-", -1, x + 50.0 * s + big + 4.0 * s, bh),
+            ("+", 1, x + w - big - 4.0 * s - bh, bh),
+            ("+10", 10, x + w - big, big),
+        ];
+        for (l, d, bx, bw) in spots {
+            if self.button(Rect::new(bx, y, bw, bh), l, false) {
+                m += d;
+            }
+        }
+        self.ctext(&mines.to_string(), (spots[1].2 + bh + spots[2].2) / 2.0, y + bh / 2.0, f, TEXT);
+        mines = clamp_mines(dims, m.max(1) as usize);
+        self.custom = (dims, mines);
+        y += bh + gap;
+        let n: usize = dims.iter().product();
+        self.text(&format!("{} cells, {:.1}% mines", n, mines as f32 * 100.0 / n as f32), x, mid(y), 13.0 * s, DIM);
+        if self.button(Rect::new(x + w - 130.0 * s, y, 130.0 * s, bh), "Play custom", false) {
+            self.clip = None;
+            self.new_game(dims, mines);
+            return;
+        }
+        y += bh + gap + 8.0 * s;
+
+        // Options. A tap anywhere on a line flips it.
+        let opts = [
+            ("No-guess boards", self.set.fair),
+            ("Numbers count down as you flag", self.set.delta),
+            ("Opening animation", self.set.anim),
+        ];
+        for (k, (l, on)) in opts.iter().enumerate() {
+            self.button(Rect::new(x, y, bh, bh), if *on { "x" } else { "" }, *on);
+            self.text(l, x + bh + 12.0 * s, mid(y), f, TEXT);
+            if self.tapped(Rect::new(x, y, w, bh)) {
+                match k {
+                    0 => self.set.fair = !on,
+                    1 => self.set.delta = !on,
+                    _ => self.set.anim = !on,
+                }
+                self.set.save();
+            }
+            y += bh + 6.0 * s;
+        }
+        // Two lines of minus, value, plus, name.
+        let (hold, scale) = (self.set.hold, self.set.scale);
+        let lines = [
+            (format!("{:.2} s", hold), "Hold time to open"),
+            (format!("{:.0}%", scale * 100.0), "Size of text"),
+        ];
+        for (k, (val, name)) in lines.iter().enumerate() {
+            let mut step = 0.0;
+            if self.button(Rect::new(x, y, bh, bh), "-", false) {
+                step = -1.0;
+            }
+            self.ctext(val, x + bh + 34.0 * s, y + bh / 2.0, f, TEXT);
+            if self.button(Rect::new(x + bh + 68.0 * s, y, bh, bh), "+", false) {
+                step = 1.0;
+            }
+            self.text(name, x + 2.0 * bh + 78.0 * s, mid(y), f, TEXT);
+            if step != 0.0 {
+                if k == 0 {
+                    self.set.hold = ((hold + 0.05 * step) * 20.0).round().clamp(3.0, 16.0) / 20.0;
+                } else {
+                    self.set.scale = ((scale + 0.1 * step) * 10.0).round().clamp(5.0, 30.0) / 10.0;
+                }
+                self.set.save();
+            }
+            y += bh + 6.0 * s;
+        }
+        y += 8.0 * s;
+        let half = (w - gap) / 2.0;
+        let back = self.button(Rect::new(x, y, half, bh), "Back to game", false);
+        let replay = self.button(Rect::new(x + half + gap, y, half, bh), "Replay this board", false);
+        if self.sheet_end(r, "Hypersweep") || back {
+            self.screen = Screen::Game;
+        } else if replay {
+            self.restart();
+            self.screen = Screen::Game;
+        }
+    }
+
+    fn draw_help_touch(&mut self, can_close: bool) {
+        let s = self.s;
+        const INTRO: [&str; 3] = [
+            "The board is a 4D grid. Each small square grid is one flat slice. The slices sit in a grid of their own: the labels at its edges give each one's z and w.",
+            "A cell touches up to 80 others: the 3x3 block around it in its own slice, and the same 3x3 block in each of the 8 slices around that one.",
+            "Tap an open cell: every cell it touches lights up, one outlined block a slice.",
+        ];
+        const MOVES: [(&str, &str); 10] = [
+            ("Tap a hidden cell", "plant a flag, or lift it again"),
+            ("Hold a hidden cell", "open it"),
+            ("Tap a number", "open the cells around it, or flag them if all are mines"),
+            ("Hold a number", "pin it; pin a second to light the cells only it touches"),
+            ("Drag, pinch", "move the board, zoom"),
+            ("Tap a small board", "zoom in on that spot; Fit shows the whole board again"),
+            ("Hint", "a safe cell, a sure mine or a wrong flag, with its proof"),
+            ("Undo", "take a move back, even after a mine"),
+            ("New", "start a new game"),
+            ("Menu", "board size, options, best times, hold time"),
+        ];
+        const END: [&str; 2] = [
+            "A dot marks a number with all its mines flagged: tap it.",
+            "Your game is saved as you play and comes back when you open the app again.",
+        ];
+        let f = 15.0 * s;
+        let (lh, para) = (21.0 * s, 9.0 * s);
+        let panel_w = (screen_width() - self.inset[0] - self.inset[2] - 12.0 * s).min(560.0 * s);
+        let w = panel_w - 32.0 * s;
+        let two = w >= 440.0 * s;
+        let key_w = 150.0 * s;
+        // Text, colour, indent, space above.
+        let mut lines: Vec<(String, Color, f32, f32)> = vec![];
+        for (k, p) in INTRO.iter().chain(END.iter()).enumerate() {
+            if k == INTRO.len() {
+                for (key, what) in MOVES {
+                    if two {
+                        for (j, l) in self.wrap(what, f, w - key_w).into_iter().enumerate() {
+                            if j == 0 {
+                                lines.push((key.to_string(), GOLD, 0.0, para));
+                                lines.push((l, TEXT, key_w, -lh));
+                            } else {
+                                lines.push((l, TEXT, key_w, 0.0));
+                            }
+                        }
+                    } else {
+                        lines.push((key.to_string(), GOLD, 0.0, para));
+                        for l in self.wrap(what, f, w - 12.0 * s) {
+                            lines.push((l, TEXT, 12.0 * s, 0.0));
+                        }
+                    }
+                }
+            }
+            for (j, l) in self.wrap(p, f, w).into_iter().enumerate() {
+                lines.push((l, TEXT, 0.0, if j == 0 { para } else { 0.0 }));
+            }
+        }
+        let content = lines.iter().map(|l| lh + l.3).sum::<f32>() + 16.0 * s;
+        let (r, mut y) = self.sheet(content);
+        let (top, bot) = (r.y, r.y + r.h);
+        for (t, c, indent, above) in &lines {
+            y += above + lh;
+            if y > top && y < bot + lh {
+                self.text(t, r.x + 16.0 * s + indent, y - lh * 0.3, f, *c);
+            }
+        }
+        // A tap anywhere shuts it; a drag scrolls.
+        if (self.sheet_end(r, "How to play") || self.tap.is_some()) && can_close {
+            self.screen = Screen::Game;
         }
     }
 
@@ -1428,6 +2254,9 @@ impl App {
     }
 
     fn draw_menu(&mut self) {
+        if self.touch {
+            return self.draw_menu_touch();
+        }
         let s = self.s;
         let row = 38.0 * s;
         let r = self.panel(600.0 * s, 20.0 * s + row * (PRESETS.len() as f32 + 9.3), "Hypersweep");
@@ -1571,6 +2400,9 @@ impl App {
     }
 
     fn draw_help(&mut self, can_close: bool) {
+        if self.touch {
+            return self.draw_help_touch(can_close);
+        }
         let s = self.s;
         const LINES: [(&str, &str); 25] = [
             ("", "The board is a 4D grid. Each small square grid is one flat slice."),
@@ -1583,7 +2415,7 @@ impl App {
             ("Right click", "flag a mine"),
             ("Left click a number", "open the cells around it, or flag them if all are mines"),
             ("Right click a number", "flag the cells around it, if all must be mines"),
-            ("Middle click or P", "pin a number, then point at another to compare the two"),
+            ("Middle click or P", "pin a number; pin a second to light the cells only it touches"),
             ("Hold Shift", "fade every cell the cursor does not touch"),
             ("Wheel, + and -", "zoom"),
             ("Drag", "move the board"),
@@ -1611,7 +2443,7 @@ impl App {
             }
             y += lh;
         }
-        if can_close && is_mouse_button_pressed(MouseButton::Left) {
+        if can_close && self.tap.is_some() {
             self.screen = Screen::Game;
         }
     }
@@ -1621,8 +2453,23 @@ impl App {
         let auto = if screen_dpi_scale() <= 1.0 && screen_height() > 1500.0 { 2.0 } else { 1.0 };
         // Never so big that the menu and help panels fall off the window.
         let room = (screen_width() / 700.0).min(screen_height() / 700.0);
-        let s = (auto * self.set.scale).min(room).max(0.4);
+        let mut s = (auto * self.set.scale).min(room).max(0.4);
         let size = vec2(screen_width(), screen_height());
+        if self.touch {
+            // Test runs fix these; a phone reports them.
+            if !self.fixed {
+                self.density = plat::density();
+                self.inset = plat::insets();
+            }
+            // Never so big that the short side holds less than 320 dp.
+            let short = (size.x - self.inset[0] - self.inset[2]).min(size.y - self.inset[1] - self.inset[3]);
+            // The size setting stops where it would stop doing anything.
+            let most = ((short / 320.0 / self.density * 10.0).floor() / 10.0).max(0.5);
+            if self.set.scale > most {
+                self.set.scale = most;
+            }
+            s = (self.density * self.set.scale).min(short / 320.0).max(0.4);
+        }
         if s != self.s || size != self.last_size {
             self.s = s;
             self.last_size = size;
@@ -1630,14 +2477,50 @@ impl App {
                 self.clamp_view();
             }
         }
+        self.pick_flip();
         if self.auto_fit {
             self.fit();
         }
         self.poll_gen();
+        if self.screen != self.shown {
+            self.shown = self.screen;
+            self.scroll = 0.0;
+            self.fling = Vec2::ZERO;
+            // A finger still down from the old screen does nothing on the new one.
+            if let Some(f) = &mut self.finger {
+                (f.fired, f.drag, f.board) = (true, false, false);
+            }
+        }
+        self.pointers();
         self.input();
+        let dt = (t0 - self.last_frame).clamp(0.0, 0.05) as f32;
+        if self.fling != Vec2::ZERO {
+            // A flick carries the board, or a panel, on for a moment.
+            if self.screen == Screen::Game {
+                self.off += self.fling * dt;
+                self.auto_fit = false;
+            } else {
+                self.scroll -= self.fling.y * dt;
+            }
+            self.fling *= (-5.0 * dt).exp();
+            if self.fling.length() < 30.0 * self.s {
+                self.fling = Vec2::ZERO;
+                self.off = self.off.round();
+            }
+        }
+        if let Some(g) = &self.glide {
+            let t = ((t0 - g.t0) / 0.18).min(1.0) as f32;
+            let (at, anchor, z) = (g.at, g.anchor, g.from * (g.to / g.from).powf(1.0 - (1.0 - t).powi(3)));
+            self.zoom = self.snap(z);
+            self.off = (at - anchor * self.zoom).round();
+            if t >= 1.0 {
+                self.glide = None;
+            }
+        }
+        self.scroll = self.scroll.clamp(0.0, self.scroll_max);
         self.clamp_view();
         self.last_mouse = Vec2::from(mouse_position());
-        if self.board.status == Status::Playing && self.screen == Screen::Game {
+        if self.board.status == Status::Playing && self.screen == Screen::Game && plat::foreground() {
             // An idle game draws about once a second, so a long gap between frames is normal.
             // `get_frame_time` lags a frame behind, which would show each new second a frame late.
             self.elapsed += (t0 - self.last_frame).min(1.5);
@@ -1665,13 +2548,18 @@ impl App {
             || (now as f32) < self.anim_until
             || (self.hint.is_some() && now as f32 - self.hint_at < HINT_PULSE)
             || self.press.is_some()
+            || self.finger.is_some()
+            || self.pinch.is_some()
+            || self.glide.is_some()
+            || self.fling != Vec2::ZERO
             || !get_keys_down().is_empty();
         if moving {
             return 0.0;
         }
         // Four times a second at least: the X server does not tell us when a covered window
         // comes back into view, so this is what repaints it.
-        let mut t = 0.25f64;
+        // A phone tells us when the game comes back into view, so it can sleep longer.
+        let mut t: f64 = if plat::ANDROID { 30.0 } else { 0.25 };
         if self.board.status == Status::Playing && self.screen == Screen::Game {
             t = t.min(1.0 - self.elapsed.fract());
         }
@@ -1748,22 +2636,54 @@ fn spawn_waker() -> Option<mpsc::Sender<f64>> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// On Android another thread may ask for a frame. `plat::ask_frame` does not ask while the game
+/// is in the background: with no surface to draw on, the request would keep the render thread busy.
+#[cfg(target_os = "android")]
+fn spawn_waker() -> Option<mpsc::Sender<f64>> {
+    let (tx, rx) = mpsc::channel::<f64>();
+    std::thread::spawn(move || {
+        let mut wait = None;
+        loop {
+            wait = match wait {
+                None => match rx.recv() {
+                    Ok(s) => Some(s),
+                    Err(_) => return,
+                },
+                Some(s) => match rx.recv_timeout(Duration::from_secs_f64(s)) {
+                    Ok(s) => Some(s),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        plat::ask_frame();
+                        None
+                    }
+                    Err(_) => return,
+                },
+            };
+        }
+    });
+    Some(tx)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn spawn_waker() -> Option<mpsc::Sender<f64>> {
     None
 }
 
 /// Sleep between frames when nothing moves. SWEEPER_NO_SLEEP=1 turns that off and redraws every frame.
 fn sleeps() -> bool {
-    cfg!(target_os = "linux") && std::env::var_os("SWEEPER_NO_SLEEP").is_none()
+    (cfg!(target_os = "linux") || plat::ANDROID) && std::env::var_os("SWEEPER_NO_SLEEP").is_none()
 }
 
 fn conf() -> macroquad::conf::Conf {
+    // --size WxH, for tests.
+    let args: Vec<String> = std::env::args().collect();
+    let size = args.iter().position(|a| a == "--size").and_then(|i| args.get(i + 1));
+    let size: Vec<i32> = size.map_or(vec![], |v| v.split('x').filter_map(|p| p.parse().ok()).collect());
+    let (w, h) = if size.len() == 2 { (size[0], size[1]) } else { (1400, 900) };
     macroquad::conf::Conf {
         miniquad_conf: Conf {
             window_title: "Hypersweep".to_string(),
-            window_width: 1400,
-            window_height: 900,
+            window_width: w,
+            window_height: h,
             high_dpi: true,
             window_resizable: true,
             platform: miniquad::conf::Platform {
@@ -1773,12 +2693,15 @@ fn conf() -> macroquad::conf::Conf {
             },
             ..Default::default()
         },
+        // On a phone the fingers ask for frames themselves, at most one at a time: see
+        // `plat::take_touches`. A request from macroquad for each touch would pile up.
         update_on: Some(macroquad::conf::UpdateTrigger {
             key_down: true,
-            mouse_down: true,
-            mouse_up: true,
-            mouse_motion: true,
+            mouse_down: !plat::ANDROID,
+            mouse_up: !plat::ANDROID,
+            mouse_motion: !plat::ANDROID,
             mouse_wheel: true,
+            touch: !plat::ANDROID,
             ..Default::default()
         }),
         ..Default::default()
@@ -1811,6 +2734,24 @@ async fn main() {
         let d: Vec<f32> = d.split('x').filter_map(|p| p.parse().ok()).collect();
         request_new_screen_size(d[0], d[1]);
     }
+    // Phone tests: --touch, --density D, --insets L,T,R,B, and --touches "T d|u ID X Y; ..." for fingers
+    // that go down (or move) and up T seconds after the board is ready.
+    if arg("--density").is_some() || arg("--insets").is_some() {
+        app.fixed = true;
+        app.density = num("--density").unwrap_or(1.0) as f32;
+        let v: Vec<f32> = arg("--insets").unwrap_or_default().split(',').filter_map(|p| p.parse().ok()).collect();
+        if v.len() == 4 {
+            app.inset = [v[0], v[1], v[2], v[3]];
+        }
+    }
+    for e in arg("--touches").unwrap_or_default().split(';') {
+        let p: Vec<&str> = e.split_whitespace().collect();
+        if let [t, kind, id, x, y] = p[..] {
+            if let (Ok(t), Ok(id), Ok(x), Ok(y)) = (t.parse(), id.parse(), x.parse(), y.parse()) {
+                app.script.push((t, kind.chars().next().unwrap_or('d'), id, vec2(x, y)));
+            }
+        }
+    }
     let mut autoplay = arg("--autoplay").and_then(|p| p.parse::<i32>().ok()).unwrap_or(-1);
     let shot = arg("--shot");
     let (bench, cap, secs) = (arg("--bench"), num("--cap"), num("--secs"));
@@ -1830,6 +2771,7 @@ async fn main() {
     let mut settled = false;
 
     loop {
+        plat::frame_began();
         if autoplay >= 0 && app.gen.is_none() {
             let g = app.board.grid.clone();
             if !app.board.placed {
@@ -1861,12 +2803,21 @@ async fn main() {
                     app.zoom = z as f32;
                     app.auto_fit = false;
                 }
+                // --pins A,B: pin two cells by index.
+                if let Some(v) = arg("--pins") {
+                    for c in v.split(',').filter_map(|c| c.parse::<usize>().ok()).filter(|&c| c < g.n) {
+                        app.toggle_pin(c);
+                    }
+                }
                 match arg("--screen").as_deref() {
                     Some("menu") => app.screen = Screen::Menu,
                     Some("help") => app.screen = Screen::Help,
                     _ => {}
                 }
             }
+        }
+        if app.script_t0.is_none() {
+            app.script_t0 = ready_at;
         }
         if ready_at.is_some() {
             let centre = vec2(screen_width() / 2.0, screen_height() / 2.0);
@@ -1905,11 +2856,17 @@ async fn main() {
                     get_screen_data().export_png(path);
                 }
                 eprintln!("frames {frames}, whole loop {loop_ms:.3} ms, update+draw calls {:.3} ms", app.frame_ms);
+                let b = &app.board;
+                eprintln!(
+                    "state: flags {} open {} lost {} focus {:?} pins {:?} {:?} off {} {} screen {} scroll {}",
+                    b.flags, b.revealed, b.status == Status::Lost, app.focus, app.pin, app.pin2, app.off.x, app.off.y, app.screen as u8, app.scroll
+                );
                 eprintln!("after ready: {seen} frames, mean {:.3} ms, worst {max_ms:.3} ms, zoom {}", sum_ms / seen.max(1) as f64, app.zoom);
                 break;
             }
         }
-        if app.quit {
+        // An Android app does not quit itself: a loop that ends would leave a frozen screen.
+        if app.quit && !plat::ANDROID {
             app.save_game();
             break;
         }
@@ -1917,10 +2874,12 @@ async fn main() {
         // what a click or key changed late in a frame gets shown.
         let wait = if hooks || autoplay >= 0 { 0.0 } else { app.next_wake() };
         match &waker {
+            // In the background there is nothing to draw on. Coming back draws a frame by itself.
+            _ if !plat::foreground() => {}
             Some(w) if wait > 0.0 && settled => {
                 let _ = w.send(wait);
             }
-            _ => miniquad::window::schedule_update(),
+            _ => plat::ask_frame(),
         }
         settled = wait > 0.0 && !settled;
         next_frame().await

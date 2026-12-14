@@ -1,0 +1,3 @@
+        drawEdgeToEdge();
+        sendBackToGame();
+        askForFastFrames();

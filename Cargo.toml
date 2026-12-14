@@ -3,6 +3,15 @@ name = "hypersweep"
 version = "0.1.0"
 edition = "2021"
 
+# The Android build: the game as a shared library. Empty on other systems.
+# See packaging/android.
+[lib]
+path = "packaging/android/lib.rs"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+bench = false
+
 [dependencies]
 macroquad = { version = "0.4", default-features = false }
 
