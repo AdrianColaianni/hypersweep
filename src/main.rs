@@ -160,9 +160,9 @@ enum Hold {
 }
 
 /// Cells smaller than this many dp are too small for a finger: a tap zooms in first.
-const MIN_TAP: f32 = 24.0;
+const MIN_TAP: f32 = 18.0;
 /// The cell size a tap on a small board zooms to, in dp.
-const TAP_ZOOM: f32 = 44.0;
+const TAP_ZOOM: f32 = 30.0;
 
 struct Settings {
     dims: [usize; 4],
@@ -1655,7 +1655,7 @@ impl App {
                                 let v = if self.set.delta { n - b.flag_adj[i] as i32 } else { n };
                                 if v == 0 {
                                     // All mines flagged: a click opens the rest.
-                                    draw_circle(cx, cy, (zm * 0.09).max(1.5), DOT);
+                                    draw_circle(cx, cy, (zm * 0.16).max(2.5), DOT);
                                 } else if v < 0 {
                                     texts.push((v, cx, cy, fsize * 0.9, RED));
                                 } else {
