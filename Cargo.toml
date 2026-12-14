@@ -1,5 +1,5 @@
 [package]
-name = "sweeper4d"
+name = "hypersweep"
 version = "0.1.0"
 edition = "2021"
 

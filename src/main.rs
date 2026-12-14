@@ -133,7 +133,7 @@ fn config_path() -> std::path::PathBuf {
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"));
-    base.join("sweeper4d").join("config")
+    base.join("hypersweep").join("config")
 }
 
 impl Settings {
@@ -1430,7 +1430,7 @@ impl App {
     fn draw_menu(&mut self) {
         let s = self.s;
         let row = 38.0 * s;
-        let r = self.panel(600.0 * s, 20.0 * s + row * (PRESETS.len() as f32 + 9.3), "4D Minesweeper");
+        let r = self.panel(600.0 * s, 20.0 * s + row * (PRESETS.len() as f32 + 9.3), "Hypersweep");
         let (x, w) = (r.x + 20.0 * s, r.w - 40.0 * s);
         let mut y = r.y + 56.0 * s;
         let small = 13.0 * s;
@@ -1761,7 +1761,7 @@ fn sleeps() -> bool {
 fn conf() -> macroquad::conf::Conf {
     macroquad::conf::Conf {
         miniquad_conf: Conf {
-            window_title: "4D Minesweeper".to_string(),
+            window_title: "Hypersweep".to_string(),
             window_width: 1400,
             window_height: 900,
             high_dpi: true,
