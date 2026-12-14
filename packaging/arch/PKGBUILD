@@ -1,0 +1,48 @@
+# Builds Hypersweep from the newest commit on GitHub.
+# The repo is private, so the machine needs an SSH key that GitHub accepts.
+pkgname=hypersweep-git
+pkgver=0
+pkgrel=1
+pkgdesc="Minesweeper on a 4D grid"
+arch=('x86_64')
+url="https://github.com/AdrianColaianni/hypersweep"
+license=('LicenseRef-none' 'OFL-1.1')
+depends=('gcc-libs' 'glibc' 'libx11' 'libxi' 'libxkbcommon' 'libglvnd')
+makedepends=('cargo' 'git')
+provides=('hypersweep')
+conflicts=('hypersweep')
+options=('!lto' '!debug')
+source=("hypersweep::git+ssh://git@github.com/AdrianColaianni/hypersweep.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd hypersweep
+  printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+  cd hypersweep
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc --print host-tuple)"
+}
+
+build() {
+  cd hypersweep
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd hypersweep
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --release
+}
+
+package() {
+  cd hypersweep
+  install -Dm755 target/release/hypersweep "$pkgdir/usr/bin/hypersweep"
+  install -Dm644 packaging/hypersweep.desktop "$pkgdir/usr/share/applications/hypersweep.desktop"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/hypersweep/README.md"
+}

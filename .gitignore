@@ -2,3 +2,7 @@
 
 # graft's local graph cache — regenerable, not committed (run `graft build`).
 /graft/
+
+# makepkg output
+/packaging/arch/*
+!/packaging/arch/PKGBUILD

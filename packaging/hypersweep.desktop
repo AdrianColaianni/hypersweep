@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Hypersweep
+Comment=Minesweeper on a 4D grid
+Exec=hypersweep
+Terminal=false
+Categories=Game;LogicGame;
