@@ -1,6 +1,8 @@
 mod board;
 mod plat;
 mod solver;
+mod theme;
+mod xmas;
 
 use board::*;
 use macroquad::prelude::*;
@@ -8,15 +10,7 @@ use solver::{deduce, generate, Generated};
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
-
-const fn rgb(h: u32) -> Color {
-    Color {
-        r: ((h >> 16) & 255) as f32 / 255.0,
-        g: ((h >> 8) & 255) as f32 / 255.0,
-        b: (h & 255) as f32 / 255.0,
-        a: 1.0,
-    }
-}
+use theme::{pal, rgb};
 
 fn alpha(c: Color, a: f32) -> Color {
     Color { a, ..c }
@@ -26,49 +20,12 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
     Color::new(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, 1.0)
 }
 
-const BG: Color = rgb(0x191724);
-const BAR: Color = rgb(0x1f1d2e);
-const FRAME: Color = rgb(0x26233a);
-const FRAME_HL: Color = rgb(0x524f67);
-const HID: Color = rgb(0x524f67);
-const HID_HL: Color = rgb(0x7c7896);
-const REV: Color = rgb(0x1f1d2e);
-const REV_HL: Color = rgb(0x393552);
-const HID_PIN: Color = rgb(0xa58a6c);
-const HID_BOTH: Color = rgb(0x9b86bd);
-const REV_PIN: Color = rgb(0x40362f);
-const REV_BOTH: Color = rgb(0x3d3358);
-const BLOCK: Color = rgb(0x9ccfd8);
-const PIN: Color = rgb(0xebbcba);
-const PIN2: Color = rgb(0x9ccfd8);
-const HID_PIN2: Color = rgb(0x73899a);
-const REV_PIN2: Color = rgb(0x323847);
-const DOT: Color = rgb(0x3e8fb0);
-const PRESSED: Color = rgb(0x2a273f);
-const TEXT: Color = rgb(0xe0def4);
-const DIM: Color = rgb(0x908caa);
-const GOLD: Color = rgb(0xf6c177);
-const RED: Color = rgb(0xeb6f92);
-const GREEN: Color = rgb(0x9ccfd8);
-const BTN: Color = rgb(0x26233a);
-const BTN_HOT: Color = rgb(0x403d52);
-const NUM: [Color; 8] = [
-    rgb(0x9ccfd8),
-    rgb(0x3e8fb0),
-    rgb(0xeb6f92),
-    rgb(0xc4a7e7),
-    rgb(0xf6c177),
-    rgb(0xebbcba),
-    rgb(0xea9a97),
-    rgb(0x908caa),
-];
-
 /// Colour of a number. Past 8 the colours would repeat, so those go white.
 fn num_col(v: i32) -> Color {
     if v > 8 {
-        TEXT
+        pal().text
     } else {
-        NUM[(v as usize - 1) % 8]
+        pal().num[(v as usize - 1) % 8]
     }
 }
 
@@ -170,6 +127,9 @@ struct Settings {
     fair: bool,
     delta: bool,
     anim: bool,
+    /// The Christmas theme, if the player has picked against the season. None follows the calendar:
+    /// on in December and off for the rest of the year.
+    xmas: Option<bool>,
     scale: f32,
     /// Seconds a finger must rest on a cell to open it.
     hold: f32,
@@ -191,10 +151,11 @@ impl Settings {
             fair: true,
             delta: true,
             anim: true,
+            xmas: None,
             scale: 1.0,
             hold: 0.35,
             best: HashMap::new(),
-            readonly: std::env::args().any(|a| ["--shot", "--preset", "--dims", "--bench", "--secs", "--touches"].contains(&a.as_str())),
+            readonly: std::env::args().any(|a| ["--shot", "--preset", "--dims", "--bench", "--secs", "--touches", "--theme"].contains(&a.as_str())),
             first_run: false,
         };
         let Ok(text) = std::fs::read_to_string(config_path()) else {
@@ -214,6 +175,7 @@ impl Settings {
                 "fair" => s.fair = v == "1",
                 "delta" => s.delta = v == "1",
                 "anim" => s.anim = v == "1",
+                "xmas" => s.xmas = Some(v == "1"),
                 "scale" => s.scale = v.parse::<f32>().ok().filter(|x| x.is_finite()).unwrap_or(1.0).clamp(0.5, 3.0),
                 "hold" => s.hold = v.parse::<f32>().ok().filter(|x| x.is_finite()).unwrap_or(0.35).clamp(0.15, 0.8),
                 _ => {
@@ -237,6 +199,9 @@ impl Settings {
             "dims={}x{}x{}x{}\nmines={}\nfair={}\ndelta={}\nanim={}\nscale={}\nhold={}\n",
             d[0], d[1], d[2], d[3], self.mines, self.fair as u8, self.delta as u8, self.anim as u8, self.scale, self.hold
         );
+        if let Some(on) = self.xmas {
+            out += &format!("xmas={}\n", on as u8);
+        }
         let mut keys: Vec<_> = self.best.iter().collect();
         keys.sort_by(|a, b| a.0.cmp(b.0));
         for (k, v) in keys {
@@ -266,6 +231,10 @@ fn fmt_time(t: f64) -> String {
 
 struct App {
     font: Font,
+    /// What the Christmas theme draws: snow, snow caps and lights.
+    decor: xmas::Decor,
+    /// Seconds added to the clock that moves the snow. Tests set it to look at another moment.
+    clock: f64,
     set: Settings,
     board: Board,
     seed: u64,
@@ -356,6 +325,7 @@ struct App {
 impl App {
     fn new(font: Font) -> App {
         let set = Settings::load();
+        theme::set_xmas(set.xmas.unwrap_or_else(theme::december));
         let grid = Arc::new(Grid::new(set.dims));
         let n = grid.n;
         let custom = (set.dims, set.mines);
@@ -364,6 +334,8 @@ impl App {
             board: Board::new(grid, set.mines),
             set,
             seed: 0,
+            decor: xmas::Decor::new(),
+            clock: 0.0,
             gen: None,
             fair: None,
             undo: vec![],
@@ -604,6 +576,13 @@ impl App {
         self.save_game();
     }
 
+    /// Switches the Christmas theme on or off.
+    /// A choice that matches the season is not kept, so the theme goes on following the calendar.
+    fn set_xmas(&mut self, on: bool) {
+        self.set.xmas = Some(on).filter(|&on| on != theme::december());
+        theme::set_xmas(on);
+    }
+
     fn say(&mut self, m: &str) {
         self.msg = m.to_string();
         self.msg_until = get_time() + 5.0;
@@ -842,6 +821,15 @@ impl App {
         }
     }
 
+    /// Heights of the lights under the top bar and of the snow on the bottom bar. Zero with no Christmas theme.
+    fn decor_h(&self) -> (f32, f32) {
+        if theme::xmas() {
+            (xmas::LIGHTS_H * self.s, xmas::DRIFT_H * self.s)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
     fn world(&self) -> Vec2 {
         let [x, y, mut z, mut w] = self.board.grid.dims.map(|d| d as f32);
         if self.flip {
@@ -857,8 +845,10 @@ impl App {
         if self.touch {
             (lm, m) = (28.0 * s + self.inset[0], 8.0 * s);
         }
+        let (lights, drift) = self.decor_h();
+        let (tm, m_low) = (tm + lights, m + drift);
         let aw = screen_width() - lm - m - self.inset[2];
-        let ah = screen_height() - self.top_h() - self.bot_h() - tm - m;
+        let ah = screen_height() - self.top_h() - self.bot_h() - tm - m_low;
         (lm, tm, aw, ah)
     }
 
@@ -1444,14 +1434,14 @@ impl App {
     fn button(&self, r: Rect, label: &str, on: bool) -> bool {
         let hot = self.hover.map_or(false, |p| r.contains(p) && self.clip.map_or(true, |c| c.contains(p)));
         let bg = if on {
-            rgb(0x31748f)
+            pal().on
         } else if hot {
-            BTN_HOT
+            pal().btn_hot
         } else {
-            BTN
+            pal().btn
         };
         draw_rectangle(r.x.round(), r.y.round(), r.w.round(), r.h.round(), bg);
-        self.ctext(label, r.x + r.w / 2.0, r.y + r.h / 2.0, 15.0 * self.s, TEXT);
+        self.ctext(label, r.x + r.w / 2.0, r.y + r.h / 2.0, 15.0 * self.s, pal().text);
         self.tapped(r)
     }
 
@@ -1460,20 +1450,23 @@ impl App {
         let hot = self.hover.map_or(false, |p| r.contains(p) && self.clip.map_or(true, |c| c.contains(p)));
         let (x, y, w, h) = (r.x.round(), r.y.round(), r.w.round(), r.h.round());
         let (bg, ink) = if on {
-            (tint, BG)
+            (tint, pal().bg)
         } else {
-            (mix(BTN, tint, if hot { 0.38 } else { 0.2 }), mix(tint, TEXT, 0.45))
+            (mix(pal().btn, tint, if hot { 0.38 } else { 0.2 }), mix(tint, pal().text, 0.45))
         };
         draw_rectangle(x, y, w, h, bg);
         let bar = (3.0 * self.s).round().max(1.0);
         draw_rectangle(x, y + h - bar, w, bar, tint);
         self.ctext(label, r.x + r.w / 2.0, r.y + r.h / 2.0, 15.0 * self.s, ink);
+        if theme::xmas() {
+            self.decor.cap(x - self.s, x + w + self.s, y + 0.5, 3.4 * self.s, self.s, x as u32 + 7);
+        }
         self.tapped(r)
     }
 
     fn draw_flag(&self, x: f32, y: f32, z: f32, c: Color) {
         let px = x + z * 0.40;
-        draw_rectangle(px, y + z * 0.22, (z * 0.07).max(1.0), z * 0.58, TEXT);
+        draw_rectangle(px, y + z * 0.22, (z * 0.07).max(1.0), z * 0.58, pal().text);
         draw_triangle(
             vec2(px, y + z * 0.20),
             vec2(px, y + z * 0.54),
@@ -1482,16 +1475,37 @@ impl App {
         );
     }
 
+    /// A Christmas tree with a star on top. In the Christmas theme the flags of a won game turn into these.
+    fn draw_tree(&self, x: f32, y: f32, z: f32) {
+        let cx = x + z / 2.0;
+        let (leaf, trunk) = (rgb(0x8fd3a8), rgb(0x8a6a4f));
+        draw_rectangle(cx - z * 0.05, y + z * 0.74, z * 0.1, z * 0.12, trunk);
+        // Three tiers, the widest at the foot.
+        for (top, low, half) in [(0.44, 0.76, 0.30), (0.30, 0.58, 0.23), (0.17, 0.42, 0.16)] {
+            draw_triangle(vec2(cx, y + z * top), vec2(cx - z * half, y + z * low), vec2(cx + z * half, y + z * low), leaf);
+        }
+        draw_circle(cx, y + z * 0.17, (z * 0.07).max(1.0), pal().gold);
+    }
+
     fn draw_mine(&self, x: f32, y: f32, z: f32) {
         let (cx, cy) = (x + z / 2.0, y + z / 2.0);
-        let c = rgb(0x191724);
+        if theme::xmas() {
+            // A bauble: a ball that hangs from a gold cap and ring.
+            let (cy, r) = (cy + z * 0.07, z * 0.27);
+            draw_circle_lines(cx, cy - r - z * 0.13, z * 0.055, (z * 0.04).max(1.0), pal().gold);
+            draw_rectangle(cx - z * 0.09, cy - r - z * 0.08, z * 0.18, z * 0.13, pal().gold);
+            draw_circle(cx, cy, r, pal().mine);
+            draw_circle(cx - z * 0.09, cy - z * 0.09, z * 0.06, pal().glint);
+            return;
+        }
+        let c = pal().mine;
         draw_circle(cx, cy, z * 0.24, c);
         let (a, b, t) = (z * 0.34, z * 0.24, (z * 0.08).max(1.0));
         draw_line(cx - a, cy, cx + a, cy, t, c);
         draw_line(cx, cy - a, cx, cy + a, t, c);
         draw_line(cx - b, cy - b, cx + b, cy + b, t, c);
         draw_line(cx - b, cy + b, cx + b, cy - b, t, c);
-        draw_circle(cx - z * 0.08, cy - z * 0.08, z * 0.06, rgb(0xe0def4));
+        draw_circle(cx - z * 0.08, cy - z * 0.08, z * 0.06, pal().glint);
     }
 
     /// Middle click or P. The first pins a cell, the second pins another to set against it.
@@ -1579,6 +1593,8 @@ impl App {
             held
         };
         let label = 13.0 * s;
+        let festive = theme::xmas();
+        let lights = self.decor_h().0;
         // Numbers go in a second pass. Mixing them with the cell squares would switch
         // texture on every cell, and each switch costs a GPU draw call.
         let mut texts: Vec<(i32, f32, f32, f32, Color)> = vec![];
@@ -1602,7 +1618,7 @@ impl App {
                     oy - fr,
                     dx as f32 * zm + 2.0 * fr,
                     dy as f32 * zm + 2.0 * fr,
-                    FRAME,
+                    pal().frame,
                 );
                 let x0 = ((-ox / zm).floor().max(0.0)) as usize;
                 let x1 = (((sw - ox) / zm).ceil().max(0.0) as usize).min(dx);
@@ -1628,38 +1644,42 @@ impl App {
                         }
                         let boom = lost && b.mine[i] && st != FLAGGED;
                         let col = if boom {
-                            if b.exploded == Some(i) { RED } else { rgb(0x7a4358) }
+                            if b.exploded == Some(i) { pal().red } else { pal().mine_cell }
                         } else if open {
                             let c = match (hl, ph) {
-                                (_, 2) => REV_PIN2,
-                                (true, 1) => REV_BOTH,
-                                (true, _) => REV_HL,
-                                (false, 1) => REV_PIN,
-                                _ => REV,
+                                (_, 2) => pal().rev_pin2,
+                                (true, 1) => pal().rev_both,
+                                (true, _) => pal().rev_hl,
+                                (false, 1) => pal().rev_pin,
+                                _ => pal().rev,
                             };
-                            if fade < 1.0 { mix(HID, c, fade) } else { c }
+                            if fade < 1.0 { mix(pal().hid, c, fade) } else { c }
                         } else if st == HIDDEN && (held == Some(i) || (held_num.is_some() && hl)) {
-                            PRESSED
+                            pal().pressed
                         } else {
                             match (hl, ph) {
-                                (_, 2) => HID_PIN2,
-                                (true, 1) => HID_BOTH,
-                                (true, _) => HID_HL,
-                                (false, 1) => HID_PIN,
-                                _ => HID,
+                                (_, 2) => pal().hid_pin2,
+                                (true, 1) => pal().hid_both,
+                                (true, _) => pal().hid_hl,
+                                (false, 1) => pal().hid_pin,
+                                _ => pal().hid,
                             }
                         };
-                        let col = if fade_rest && !hl && self.focus != Some(i) { mix(col, BG, 0.65) } else { col };
+                        let col = if fade_rest && !hl && self.focus != Some(i) { mix(col, pal().bg, 0.65) } else { col };
                         draw_rectangle(px + pad, py + pad, side, side, col);
                         if boom {
                             self.draw_mine(px, py, zm);
                         } else if st == FLAGGED {
                             let wrong = lost && !b.mine[i];
-                            self.draw_flag(px, py, zm, if won { GREEN } else { RED });
+                            if won && festive {
+                                self.draw_tree(px, py, zm);
+                            } else {
+                                self.draw_flag(px, py, zm, if won { pal().green } else { pal().red });
+                            }
                             if wrong {
                                 let t = (zm * 0.1).max(1.5);
-                                draw_line(px + zm * 0.15, py + zm * 0.15, px + zm * 0.85, py + zm * 0.85, t, GOLD);
-                                draw_line(px + zm * 0.15, py + zm * 0.85, px + zm * 0.85, py + zm * 0.15, t, GOLD);
+                                draw_line(px + zm * 0.15, py + zm * 0.15, px + zm * 0.85, py + zm * 0.85, t, pal().gold);
+                                draw_line(px + zm * 0.15, py + zm * 0.85, px + zm * 0.85, py + zm * 0.15, t, pal().gold);
                             }
                         } else if open && draw_nums && b.count[i] > 0 && fade > 0.4 {
                             let n = b.count[i] as i32;
@@ -1671,9 +1691,9 @@ impl App {
                                 let v = if self.set.delta { n - b.flag_adj[i] as i32 } else { n };
                                 if v == 0 {
                                     // All mines flagged: a click opens the rest.
-                                    draw_circle(cx, cy, (zm * 0.16).max(2.5), DOT);
+                                    draw_circle(cx, cy, (zm * 0.16).max(2.5), pal().dot);
                                 } else if v < 0 {
-                                    texts.push((v, cx, cy, fsize * 0.9, RED));
+                                    texts.push((v, cx, cy, fsize * 0.9, pal().red));
                                 } else {
                                     let c = num_col(v);
                                     let dim = !self.set.delta && b.flag_adj[i] as i32 == n;
@@ -1682,6 +1702,11 @@ impl App {
                             }
                         }
                     }
+                }
+                if festive {
+                    // Snow lies on each slice, no deeper than the gap to the slice above.
+                    let high = ((GAP * zm - 2.0 * fr) * 0.62).min(5.0 * s);
+                    self.decor.cap(ox - fr - s, ox + dx as f32 * zm + fr + s, oy - fr * 0.4, high, s, (w * dz + z) as u32);
                 }
                 // Outline the 3x3 block of this slice that the cursor touches.
                 if let (true, Some(c)) = (near, fc) {
@@ -1694,7 +1719,7 @@ impl App {
                         (xb - xa + 1) as f32 * zm + t,
                         (yb - ya + 1) as f32 * zm + t,
                         t * 2.0,
-                        BLOCK,
+                        pal().block,
                     );
                 }
             }
@@ -1704,7 +1729,7 @@ impl App {
         // Name, count and axis of the slices that run across and down.
         let (across, down) = if flip { (('w', dw, 3), ('z', dz, 2)) } else { (('z', dz, 2), ('w', dw, 3)) };
         if wpx > 30.0 * s {
-            let ly = (self.off.y - label).max(top + label);
+            let ly = (self.off.y - label - if festive { 3.0 * s } else { 0.0 }).max(top + lights + label);
             for z in 0..across.1 {
                 let cx = self.off.x + z as f32 * (dx as f32 + GAP) * zm + wpx / 2.0;
                 if cx < 0.0 || cx > sw {
@@ -1712,11 +1737,11 @@ impl App {
                 }
                 let t = format!("{}{}", across.0, z + 1);
                 let tw = self.tw(&t, label);
-                if ly > self.off.y - label {
-                    draw_rectangle(cx - tw / 2.0 - 4.0 * s, ly - label * 0.75, tw + 8.0 * s, label * 1.5, alpha(BG, 0.85));
+                if ly > self.off.y - label + 0.5 {
+                    draw_rectangle(cx - tw / 2.0 - 4.0 * s, ly - label * 0.75, tw + 8.0 * s, label * 1.5, alpha(pal().bg, 0.85));
                 }
                 let near = fc.map_or(false, |c| c[across.2].abs_diff(z) <= 1);
-                self.ctext(&t, cx, ly, label, if near { TEXT } else { DIM });
+                self.ctext(&t, cx, ly, label, if near { pal().text } else { pal().dim });
             }
         }
         if hpx > 16.0 * s {
@@ -1729,10 +1754,10 @@ impl App {
                 let tw = self.tw(&t, label);
                 let lx = (self.off.x - tw - 10.0 * s).max(4.0 * s + self.inset[0]);
                 if lx > self.off.x - tw - 10.0 * s {
-                    draw_rectangle(lx - 3.0 * s, cy - label * 0.75, tw + 6.0 * s, label * 1.5, alpha(BG, 0.85));
+                    draw_rectangle(lx - 3.0 * s, cy - label * 0.75, tw + 6.0 * s, label * 1.5, alpha(pal().bg, 0.85));
                 }
                 let near = fc.map_or(false, |c| c[down.2].abs_diff(w) <= 1);
-                self.text(&t, lx, cy + label * 0.36, label, if near { TEXT } else { DIM });
+                self.text(&t, lx, cy + label * 0.36, label, if near { pal().text } else { pal().dim });
             }
         }
         // Text widths for this frame's font size, measured once per number.
@@ -1752,22 +1777,22 @@ impl App {
         let line = (2.0 * s).max(zm * 0.08) * 2.0;
         if let Some(f) = self.pin {
             let p = self.cell_pos(f).round();
-            draw_rectangle_lines(p.x, p.y, zm, zm, line, PIN);
+            draw_rectangle_lines(p.x, p.y, zm, zm, line, pal().pin);
         }
         if let Some(f) = self.pin2 {
             let p = self.cell_pos(f).round();
-            draw_rectangle_lines(p.x, p.y, zm, zm, line, PIN2);
+            draw_rectangle_lines(p.x, p.y, zm, zm, line, pal().pin2);
         }
         if let Some(f) = self.focus {
             let p = self.cell_pos(f).round();
-            draw_rectangle_lines(p.x, p.y, zm, zm, line, GOLD);
+            draw_rectangle_lines(p.x, p.y, zm, zm, line, pal().gold);
         }
         if let Some((i, kind, why)) = self.hint {
             let p = self.cell_pos(i).round();
             let c = match kind {
-                HintKind::Safe | HintKind::WrongFlag => GREEN,
-                HintKind::Mine => RED,
-                HintKind::Guess => GOLD,
+                HintKind::Safe | HintKind::WrongFlag => pal().green,
+                HintKind::Mine => pal().red,
+                HintKind::Guess => pal().gold,
             };
             // Pulses for HINT_PULSE seconds, then rests at full size so the game can sleep.
             let pulse = 0.5 - 0.5 * ((now - self.hint_at).min(HINT_PULSE) * 6.0).cos();
@@ -1776,11 +1801,11 @@ impl App {
             draw_rectangle_lines(p.x - grow, p.y - grow, zm + 2.0 * grow, zm + 2.0 * grow, (3.0 * s).max(zm * 0.1) * 2.0, c);
             // Shape as well as colour: a mine hint carries a flag.
             if kind == HintKind::Mine {
-                self.draw_flag(p.x, p.y, zm, RED);
+                self.draw_flag(p.x, p.y, zm, pal().red);
             }
             if let Some(w) = why {
                 let p = self.cell_pos(w).round();
-                draw_rectangle_lines(p.x, p.y, zm, zm, line, TEXT);
+                draw_rectangle_lines(p.x, p.y, zm, zm, line, pal().text);
             }
         }
         // A ring that fills as the hold time runs. It is wider than a fingertip, so it shows.
@@ -1789,7 +1814,7 @@ impl App {
             if t > 0.25 {
                 let p = self.cell_pos(c) + Vec2::splat(zm / 2.0);
                 let (r, th) = ((zm * 0.95).max(40.0 * s), 5.0 * s);
-                let col = if kind == Hold::Open { TEXT } else { PIN };
+                let col = if kind == Hold::Open { pal().text } else { pal().pin };
                 draw_arc(p.x, p.y, 48, r, -90.0, th, 360.0, alpha(col, 0.2));
                 draw_arc(p.x, p.y, 48, r, -90.0, th, 360.0 * (t - 0.25) / 0.75, col);
             }
@@ -1801,13 +1826,18 @@ impl App {
         let (sw, sh, th, bh) = (screen_width(), screen_height(), self.top_h(), self.bot_h());
         let [il, it, ir, ib] = if self.touch { self.inset } else { [0.0; 4] };
         let (touch, narrow) = (self.touch, self.narrow());
-        draw_rectangle(0.0, 0.0, sw, th, BAR);
-        draw_rectangle(0.0, sh - bh, sw, bh, BAR);
+        draw_rectangle(0.0, 0.0, sw, th, pal().bar);
+        draw_rectangle(0.0, sh - bh, sw, bh, pal().bar);
+        let festive = theme::xmas();
+        if festive {
+            let t = get_time() + self.clock;
+            self.decor.lights(0.0, sw, th, s, t, pal().bar);
+            self.decor.drift(0.0, sw, sh - bh + 0.5, s);
+        }
         let (lost, won) = (self.board.status == Status::Lost, self.board.status == Status::Won);
 
         // Buttons. A narrow phone keeps the ones used most at the bottom, under the thumb.
         const NAMES: [&str; 6] = ["Menu", "New", "Hint", "Undo", "Fit", "Help"];
-        const TINTS: [Color; 6] = [rgb(0xc4a7e7), rgb(0x9ccfd8), GOLD, RED, rgb(0x3e8fb0), rgb(0xea9a97)];
         let game = self.screen == Screen::Game;
         let row = th - it;
         let (pad, gap) = (if touch { 4.0 * s } else { 7.0 * s }, 6.0 * s);
@@ -1818,7 +1848,7 @@ impl App {
         let top: &[usize] = if narrow { &[0, 5] } else { &[0, 1, 2, 3, 4, 5] };
         for &k in top {
             let w = self.tw(NAMES[k], 15.0 * s) + if touch { 28.0 } else { 22.0 } * s;
-            if self.tint_button(Rect::new(x, it + pad, w, row - 2.0 * pad), NAMES[k], TINTS[k], on(k)) && game {
+            if self.tint_button(Rect::new(x, it + pad, w, row - 2.0 * pad), NAMES[k], pal().tints[k], on(k)) && game {
                 clicked = Some(k);
             }
             x += w + gap;
@@ -1827,7 +1857,7 @@ impl App {
             let w = (sw - il - ir - 16.0 * s - 3.0 * gap) / 4.0;
             for (j, k) in [3, 2, 4, 1].into_iter().enumerate() {
                 let r = Rect::new(il + 8.0 * s + j as f32 * (w + gap), sh - ib - 52.0 * s, w, 46.0 * s);
-                if self.tint_button(r, NAMES[k], TINTS[k], on(k)) && game {
+                if self.tint_button(r, NAMES[k], pal().tints[k], on(k)) && game {
                     clicked = Some(k);
                 }
             }
@@ -1849,11 +1879,11 @@ impl App {
         let time = fmt_time(self.elapsed);
         let left = format!("{}", b.mines as i64 - b.flags as i64);
         let tx = sw - ir - 14.0 * s - self.tw(&time, big);
-        self.text(&time, tx, mid + big * 0.36, big, TEXT);
+        self.text(&time, tx, mid + big * 0.36, big, pal().text);
         let lx = tx - if narrow { 18.0 } else { 26.0 } * s - self.tw(&left, big);
-        self.text(&left, lx, mid + big * 0.36, big, TEXT);
+        self.text(&left, lx, mid + big * 0.36, big, pal().text);
         let ic = 26.0 * s;
-        self.draw_flag(lx - ic - 2.0 * s, mid - ic / 2.0, ic, RED);
+        self.draw_flag(lx - ic - 2.0 * s, mid - ic / 2.0, ic, pal().red);
 
         // Status in the middle.
         let d = b.grid.dims;
@@ -1867,7 +1897,7 @@ impl App {
         let t = fmt_time(self.elapsed);
         // Longest first; the first one that fits is shown.
         let (forms, col) = if self.gen.is_some() {
-            (vec!["Generating board...".to_string(), "Generating...".to_string()], GOLD)
+            (vec!["Generating board...".to_string(), "Generating...".to_string()], pal().gold)
         } else {
             match b.status {
                 Status::Won => {
@@ -1882,23 +1912,23 @@ impl App {
                     if !touch {
                         v.insert(0, format!("Solved in {t}{note}  -  N: new game"));
                     }
-                    (v, GREEN)
+                    (v, pal().green)
                 }
                 Status::Lost if touch => (
                     vec!["Game over.  Undo takes back the last move".to_string(), "Game over".to_string()],
-                    RED,
+                    pal().red,
                 ),
                 Status::Lost => (
                     vec!["Game over.  U: undo   N: new game".to_string(), "Game over.  U: undo".to_string(), "Game over".to_string()],
-                    RED,
+                    pal().red,
                 ),
                 Status::Playing => (
                     vec![format!("{size}  -  {left} cells to open{fair}"), format!("{left} cells to open{fair}"), format!("{left} to open")],
-                    DIM,
+                    pal().dim,
                 ),
                 Status::Ready => {
                     let verb = if touch { "tap" } else { "click" };
-                    (vec![format!("{size}  -  {verb} any cell to start"), size.clone()], DIM)
+                    (vec![format!("{size}  -  {verb} any cell to start"), size.clone()], pal().dim)
                 }
             }
         };
@@ -1910,7 +1940,7 @@ impl App {
         // Bottom line: a message, or facts about the cell in focus.
         let small = 13.0 * s;
         let info = if get_time() < self.msg_until {
-            Some((self.msg.clone(), GOLD))
+            Some((self.msg.clone(), pal().gold))
         } else if narrow && (self.gen.is_some() || b.over()) {
             // The top bar of a narrow phone has no room for the full line.
             Some((forms[0].clone(), col))
@@ -1947,7 +1977,7 @@ impl App {
                     }
                     None => {}
                 }
-                (t, TEXT)
+                (t, pal().text)
             })
         };
         if narrow {
@@ -1957,7 +1987,7 @@ impl App {
                     Status::Ready => format!("{size}  -  tap any cell to start"),
                     _ => "Tap: flag.  Hold: open.  Tap a number: open its neighbours.".to_string(),
                 };
-                (tip, DIM)
+                (tip, pal().dim)
             });
             let mut lines = self.wrap(&text, small, sw - il - ir - 20.0 * s);
             if lines.len() > 2 {
@@ -1987,7 +2017,7 @@ impl App {
         };
         let tipw = self.tw(&tip, small);
         if il + 12.0 * s + info_w + 24.0 * s < sw - ir - tipw - 12.0 * s {
-            self.text(&tip, sw - ir - tipw - 12.0 * s, by, small, DIM);
+            self.text(&tip, sw - ir - tipw - 12.0 * s, by, small, pal().dim);
         }
     }
 
@@ -2006,8 +2036,8 @@ impl App {
         let r = Rect::new((il + (aw - w) / 2.0).round(), (it + (ah - h) / 2.0).round(), w.round(), h.round());
         self.scroll_max = (content_h + head - r.h).max(0.0);
         self.scroll = self.scroll.clamp(0.0, self.scroll_max);
-        draw_rectangle(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, FRAME_HL);
-        draw_rectangle(r.x, r.y, r.w, r.h, BAR);
+        draw_rectangle(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, pal().frame_hl);
+        draw_rectangle(r.x, r.y, r.w, r.h, pal().bar);
         self.clip = Some(Rect::new(r.x, r.y + head, r.w, r.h - head));
         (r, (r.y + head - self.scroll).round())
     }
@@ -2023,18 +2053,18 @@ impl App {
             let out = rgb(0x0b0a10);
             draw_rectangle(0.0, 0.0, sw, r.y, out);
             draw_rectangle(0.0, r.y + r.h, sw, sh - r.y - r.h, out);
-            draw_rectangle(r.x - 2.0, r.y - 2.0, r.w + 4.0, 2.0, FRAME_HL);
-            draw_rectangle(r.x - 2.0, r.y + r.h, r.w + 4.0, 2.0, FRAME_HL);
+            draw_rectangle(r.x - 2.0, r.y - 2.0, r.w + 4.0, 2.0, pal().frame_hl);
+            draw_rectangle(r.x - 2.0, r.y + r.h, r.w + 4.0, 2.0, pal().frame_hl);
             // A thumb at the right edge shows how far the sheet has moved.
             let (track, all) = (r.h - head, r.h - head + self.scroll_max);
             let len = track * track / all;
-            draw_rectangle(r.x + r.w - 4.0 * s, r.y + head + (track - len) * self.scroll / self.scroll_max, 3.0 * s, len, FRAME_HL);
+            draw_rectangle(r.x + r.w - 4.0 * s, r.y + head + (track - len) * self.scroll / self.scroll_max, 3.0 * s, len, pal().frame_hl);
         }
-        draw_rectangle(r.x, r.y, r.w, head, BAR);
+        draw_rectangle(r.x, r.y, r.w, head, pal().bar);
         if self.scroll > 0.0 {
-            draw_rectangle(r.x, r.y + head - 1.0, r.w, (1.0 * s).max(1.0), FRAME_HL);
+            draw_rectangle(r.x, r.y + head - 1.0, r.w, (1.0 * s).max(1.0), pal().frame_hl);
         }
-        self.text(title, r.x + 16.0 * s, r.y + 36.0 * s, 24.0 * s, TEXT);
+        self.text(title, r.x + 16.0 * s, r.y + 36.0 * s, 24.0 * s, pal().text);
         self.button(Rect::new(r.x + r.w - 50.0 * s, r.y + 5.0 * s, 44.0 * s, 44.0 * s), "X", false)
     }
 
@@ -2044,12 +2074,21 @@ impl App {
         let wide = screen_width() - self.inset[0] - self.inset[2] >= 500.0 * s;
         let cols = if wide { 4 } else { 2 };
         let rows = (PRESETS.len() as f32 / 2.0).ceil();
+        let opts = [
+            ("No-guess boards", self.set.fair),
+            ("Numbers show mines left to flag", self.set.delta),
+            ("Animations", self.set.anim),
+            ("Christmas theme", theme::xmas()),
+        ];
+        // Each of the last two options fits in half the width: a box, a gap and its name.
+        let room = (screen_width() - self.inset[0] - self.inset[2] - 12.0 * s).min(560.0 * s) - 28.0 * s - gap;
+        let pair = opts[2..].iter().all(|o| bh + 14.0 * s + self.tw(o.0, 15.0 * s) <= room / 2.0);
         let content = rows * (ph + gap)
             + 30.0 * s
             + (4 / cols) as f32 * (bh + gap)
             + 2.0 * (bh + gap)
             + 8.0 * s
-            + 5.0 * (bh + 6.0 * s)
+            + if pair { 5.0 } else { 6.0 } * (bh + 6.0 * s)
             + 8.0 * s
             + bh
             + 14.0 * s;
@@ -2065,12 +2104,12 @@ impl App {
             let cur = (p.dims, p.mines) == (self.set.dims, self.set.mines);
             let go = self.button(rr, "", cur);
             let d = p.dims;
-            self.text(p.name, rr.x + 10.0 * s, rr.y + 22.0 * s, 16.0 * s, TEXT);
+            self.text(p.name, rr.x + 10.0 * s, rr.y + 22.0 * s, 16.0 * s, pal().text);
             let sub = format!("{}x{}x{}x{}, {} mines", d[0], d[1], d[2], d[3], p.mines);
-            self.text(&sub, rr.x + 10.0 * s, rr.y + 42.0 * s, small, if cur { TEXT } else { DIM });
+            self.text(&sub, rr.x + 10.0 * s, rr.y + 42.0 * s, small, if cur { pal().text } else { pal().dim });
             if let Some(t) = self.set.best.get(&best_key(p.dims, p.mines, self.set.fair)) {
                 let t = fmt_time(*t as f64);
-                self.text(&t, rr.x + pw - self.tw(&t, 13.0 * s) - 10.0 * s, rr.y + 22.0 * s, 13.0 * s, GOLD);
+                self.text(&t, rr.x + pw - self.tw(&t, 13.0 * s) - 10.0 * s, rr.y + 22.0 * s, 13.0 * s, pal().gold);
             }
             if go {
                 self.clip = None;
@@ -2081,19 +2120,19 @@ impl App {
         y += rows * (ph + gap);
 
         // Custom board.
-        self.text("Custom board", x, y + 19.0 * s, 13.0 * s, DIM);
+        self.text("Custom board", x, y + 19.0 * s, 13.0 * s, pal().dim);
         y += 30.0 * s;
         let (mut dims, mut mines) = self.custom;
         let iw = (w - gap * (cols - 1) as f32) / cols as f32;
         for (k, name) in ["x", "y", "z", "w"].iter().enumerate() {
             let ix = x + (k % cols) as f32 * (iw + gap);
             let iy = y + (k / cols) as f32 * (bh + gap);
-            self.text(name, ix, mid(iy), f, DIM);
+            self.text(name, ix, mid(iy), f, pal().dim);
             let (minus, plus) = (ix + 16.0 * s, ix + iw - bh);
             if self.button(Rect::new(minus, iy, bh, bh), "-", false) && dims[k] > 1 {
                 dims[k] -= 1;
             }
-            self.ctext(&dims[k].to_string(), (minus + bh + plus) / 2.0, iy + bh / 2.0, f, TEXT);
+            self.ctext(&dims[k].to_string(), (minus + bh + plus) / 2.0, iy + bh / 2.0, f, pal().text);
             if self.button(Rect::new(plus, iy, bh, bh), "+", false) && dims[k] < MAX_SIDE {
                 let mut d = dims;
                 d[k] += 1;
@@ -2103,7 +2142,7 @@ impl App {
             }
         }
         y += (4 / cols) as f32 * (bh + gap);
-        self.text("mines", x, mid(y), f, DIM);
+        self.text("mines", x, mid(y), f, pal().dim);
         let mut m = mines as i64;
         let big = 54.0 * s;
         let spots = [
@@ -2117,12 +2156,12 @@ impl App {
                 m += d;
             }
         }
-        self.ctext(&mines.to_string(), (spots[1].2 + bh + spots[2].2) / 2.0, y + bh / 2.0, f, TEXT);
+        self.ctext(&mines.to_string(), (spots[1].2 + bh + spots[2].2) / 2.0, y + bh / 2.0, f, pal().text);
         mines = clamp_mines(dims, m.max(1) as usize);
         self.custom = (dims, mines);
         y += bh + gap;
         let n: usize = dims.iter().product();
-        self.text(&format!("{} cells, {:.1}% mines", n, mines as f32 * 100.0 / n as f32), x, mid(y), 13.0 * s, DIM);
+        self.text(&format!("{} cells, {:.1}% mines", n, mines as f32 * 100.0 / n as f32), x, mid(y), 13.0 * s, pal().dim);
         if self.button(Rect::new(x + w - 130.0 * s, y, 130.0 * s, bh), "Play", false) {
             self.clip = None;
             self.new_game(dims, mines);
@@ -2131,23 +2170,27 @@ impl App {
         y += bh + gap + 8.0 * s;
 
         // Options. A tap anywhere on a line flips it.
-        let opts = [
-            ("No-guess boards", self.set.fair),
-            ("Numbers show mines left to flag", self.set.delta),
-            ("Opening animation", self.set.anim),
-        ];
         for (k, (l, on)) in opts.iter().enumerate() {
-            self.button(Rect::new(x, y, bh, bh), if *on { "x" } else { "" }, *on);
-            self.text(l, x + bh + 12.0 * s, mid(y), f, TEXT);
-            if self.tapped(Rect::new(x, y, w, bh)) {
+            // The last two share a line where there is room.
+            let (ox, ow) = match (pair, k) {
+                (true, 2) => (x, (w - gap) / 2.0),
+                (true, 3) => (x + (w + gap) / 2.0, (w - gap) / 2.0),
+                _ => (x, w),
+            };
+            self.button(Rect::new(ox, y, bh, bh), if *on { "x" } else { "" }, *on);
+            self.text(l, ox + bh + 12.0 * s, mid(y), f, pal().text);
+            if self.tapped(Rect::new(ox, y, ow, bh)) {
                 match k {
                     0 => self.set.fair = !on,
                     1 => self.set.delta = !on,
-                    _ => self.set.anim = !on,
+                    2 => self.set.anim = !on,
+                    _ => self.set_xmas(!on),
                 }
                 self.set.save();
             }
-            y += bh + 6.0 * s;
+            if !(pair && k == 2) {
+                y += bh + 6.0 * s;
+            }
         }
         // Two lines of minus, value, plus, name.
         let (hold, scale) = (self.set.hold, self.set.scale);
@@ -2160,11 +2203,11 @@ impl App {
             if self.button(Rect::new(x, y, bh, bh), "-", false) {
                 step = -1.0;
             }
-            self.ctext(val, x + bh + 34.0 * s, y + bh / 2.0, f, TEXT);
+            self.ctext(val, x + bh + 34.0 * s, y + bh / 2.0, f, pal().text);
             if self.button(Rect::new(x + bh + 68.0 * s, y, bh, bh), "+", false) {
                 step = 1.0;
             }
-            self.text(name, x + 2.0 * bh + 78.0 * s, mid(y), f, TEXT);
+            self.text(name, x + 2.0 * bh + 78.0 * s, mid(y), f, pal().text);
             if step != 0.0 {
                 if k == 0 {
                     self.set.hold = ((hold + 0.05 * step) * 20.0).round().clamp(3.0, 16.0) / 20.0;
@@ -2228,22 +2271,22 @@ impl App {
                     if two {
                         for (j, l) in self.wrap(what, f, w - key_w).into_iter().enumerate() {
                             if j == 0 {
-                                lines.push((key.to_string(), GOLD, 0.0, para));
-                                lines.push((l, TEXT, key_w, -lh));
+                                lines.push((key.to_string(), pal().gold, 0.0, para));
+                                lines.push((l, pal().text, key_w, -lh));
                             } else {
-                                lines.push((l, TEXT, key_w, 0.0));
+                                lines.push((l, pal().text, key_w, 0.0));
                             }
                         }
                     } else {
-                        lines.push((key.to_string(), GOLD, 0.0, para));
+                        lines.push((key.to_string(), pal().gold, 0.0, para));
                         for l in self.wrap(what, f, w - 12.0 * s) {
-                            lines.push((l, TEXT, 12.0 * s, 0.0));
+                            lines.push((l, pal().text, 12.0 * s, 0.0));
                         }
                     }
                 }
             }
             for (j, l) in self.wrap(p, f, w).into_iter().enumerate() {
-                lines.push((l, TEXT, 0.0, if j == 0 { para } else { 0.0 }));
+                lines.push((l, pal().text, 0.0, if j == 0 { para } else { 0.0 }));
             }
         }
         let content = lines.iter().map(|l| lh + l.3).sum::<f32>() + 16.0 * s;
@@ -2268,9 +2311,9 @@ impl App {
         let dark = if self.board.status == Status::Playing { 0.96 } else { 0.72 };
         draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.0, 0.0, 0.0, dark));
         let r = Rect::new(((sw - w) / 2.0).max(4.0).round(), ((sh - h) / 2.0).max(4.0).round(), w, h);
-        draw_rectangle(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, FRAME_HL);
-        draw_rectangle(r.x, r.y, r.w, r.h, BAR);
-        self.text(title, r.x + 20.0 * s, r.y + 36.0 * s, 24.0 * s, TEXT);
+        draw_rectangle(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, pal().frame_hl);
+        draw_rectangle(r.x, r.y, r.w, r.h, pal().bar);
+        self.text(title, r.x + 20.0 * s, r.y + 36.0 * s, 24.0 * s, pal().text);
         r
     }
 
@@ -2280,7 +2323,7 @@ impl App {
         }
         let s = self.s;
         let row = 38.0 * s;
-        let r = self.panel(600.0 * s, 20.0 * s + row * (PRESETS.len() as f32 + 9.3), "Boards and settings");
+        let r = self.panel(600.0 * s, 20.0 * s + row * (PRESETS.len() as f32 + 10.2), "Boards and settings");
         let (x, w) = (r.x + 20.0 * s, r.w - 40.0 * s);
         let mut y = r.y + 56.0 * s;
         let small = 13.0 * s;
@@ -2291,17 +2334,17 @@ impl App {
             let go = self.button(rr, "", cur);
             let d = p.dims;
             let ty = y + (row - 6.0 * s) / 2.0 + 15.0 * s * 0.36;
-            self.text(&format!("{}   {}", k + 1, p.name), x + 12.0 * s, ty, 15.0 * s, TEXT);
+            self.text(&format!("{}   {}", k + 1, p.name), x + 12.0 * s, ty, 15.0 * s, pal().text);
             self.text(
                 &format!("{}x{}x{}x{},  {} mines", d[0], d[1], d[2], d[3], p.mines),
                 x + 150.0 * s,
                 ty,
                 15.0 * s,
-                TEXT,
+                pal().text,
             );
             if let Some(t) = self.set.best.get(&best_key(p.dims, p.mines, self.set.fair)) {
                 let t = format!("best {}", fmt_time(*t as f64));
-                self.text(&t, x + w - self.tw(&t, 15.0 * s) - 12.0 * s, ty, 15.0 * s, GOLD);
+                self.text(&t, x + w - self.tw(&t, 15.0 * s) - 12.0 * s, ty, 15.0 * s, pal().gold);
             }
             if go {
                 self.new_game(p.dims, p.mines);
@@ -2312,19 +2355,19 @@ impl App {
 
         // Custom board.
         y += 8.0 * s;
-        self.text("Custom board", x, y + small, small, DIM);
+        self.text("Custom board", x, y + small, small, pal().dim);
         y += 22.0 * s;
         let bh = row - 8.0 * s;
         let mut cx = x;
         let (mut dims, mut mines) = self.custom;
         for (k, name) in ["x", "y", "z", "w"].iter().enumerate() {
-            self.text(name, cx, y + bh / 2.0 + 5.0 * s, 15.0 * s, DIM);
+            self.text(name, cx, y + bh / 2.0 + 5.0 * s, 15.0 * s, pal().dim);
             cx += 14.0 * s;
             if self.button(Rect::new(cx, y, bh, bh), "-", false) && dims[k] > 1 {
                 dims[k] -= 1;
             }
             cx += bh;
-            self.ctext(&dims[k].to_string(), cx + 16.0 * s, y + bh / 2.0, 15.0 * s, TEXT);
+            self.ctext(&dims[k].to_string(), cx + 16.0 * s, y + bh / 2.0, 15.0 * s, pal().text);
             cx += 32.0 * s;
             if self.button(Rect::new(cx, y, bh, bh), "+", false) && dims[k] < MAX_SIDE {
                 let mut d = dims;
@@ -2337,7 +2380,7 @@ impl App {
         }
         y += row;
         cx = x;
-        self.text("mines", cx, y + bh / 2.0 + 5.0 * s, 15.0 * s, DIM);
+        self.text("mines", cx, y + bh / 2.0 + 5.0 * s, 15.0 * s, pal().dim);
         cx += 50.0 * s;
         let mut m = mines as i64;
         for (l, d) in [("-10", -10i64), ("-", -1)] {
@@ -2347,7 +2390,7 @@ impl App {
             }
             cx += bw + 4.0 * s;
         }
-        self.ctext(&mines.to_string(), cx + 24.0 * s, y + bh / 2.0, 15.0 * s, TEXT);
+        self.ctext(&mines.to_string(), cx + 24.0 * s, y + bh / 2.0, 15.0 * s, pal().text);
         cx += 52.0 * s;
         for (l, d) in [("+", 1i64), ("+10", 10)] {
             let bw = if d > 1 { bh * 1.4 } else { bh };
@@ -2364,7 +2407,7 @@ impl App {
             cx + 10.0 * s,
             y + bh / 2.0 + 5.0 * s,
             small,
-            DIM,
+            pal().dim,
         );
         if self.button(Rect::new(x + w - 110.0 * s, y, 110.0 * s, bh), "Play", false) {
             self.new_game(dims, mines);
@@ -2376,28 +2419,30 @@ impl App {
         let opts = [
             ("No-guess boards: always solvable by logic", self.set.fair),
             ("Numbers show mines left to flag", self.set.delta),
-            ("Opening animation", self.set.anim),
+            ("Animations", self.set.anim),
+            ("Christmas theme", theme::xmas()),
         ];
         for (k, (l, on)) in opts.iter().enumerate() {
             let rr = Rect::new(x, y, bh, bh);
             let hit = self.button(rr, if *on { "x" } else { "" }, *on);
-            self.text(l, x + bh + 10.0 * s, y + bh / 2.0 + 5.0 * s, 15.0 * s, TEXT);
+            self.text(l, x + bh + 10.0 * s, y + bh / 2.0 + 5.0 * s, 15.0 * s, pal().text);
             if hit {
                 match k {
                     0 => self.set.fair = !on,
                     1 => self.set.delta = !on,
-                    _ => self.set.anim = !on,
+                    2 => self.set.anim = !on,
+                    _ => self.set_xmas(!on),
                 }
                 self.set.save();
             }
             y += row - 4.0 * s;
         }
-        self.text("Text and button size", x + 3.0 * bh + 46.0 * s, y + bh / 2.0 + 5.0 * s, 15.0 * s, TEXT);
+        self.text("Text and button size", x + 3.0 * bh + 46.0 * s, y + bh / 2.0 + 5.0 * s, 15.0 * s, pal().text);
         let mut sc = self.set.scale;
         if self.button(Rect::new(x, y, bh, bh), "-", false) {
             sc -= 0.1;
         }
-        self.ctext(&format!("{:.0}%", sc * 100.0), x + bh + 30.0 * s, y + bh / 2.0, 15.0 * s, TEXT);
+        self.ctext(&format!("{:.0}%", sc * 100.0), x + bh + 30.0 * s, y + bh / 2.0, 15.0 * s, pal().text);
         if self.button(Rect::new(x + bh + 60.0 * s, y, bh, bh), "+", false) {
             sc += 0.1;
         }
@@ -2458,10 +2503,10 @@ impl App {
         let mut y = r.y + 68.0 * s;
         for (k, v) in LINES {
             if k.is_empty() {
-                self.text(v, r.x + 20.0 * s, y, 15.0 * s, TEXT);
+                self.text(v, r.x + 20.0 * s, y, 15.0 * s, pal().text);
             } else {
-                self.text(k, r.x + 20.0 * s, y, 15.0 * s, GOLD);
-                self.text(v, r.x + 250.0 * s, y, 15.0 * s, TEXT);
+                self.text(k, r.x + 20.0 * s, y, 15.0 * s, pal().gold);
+                self.text(v, r.x + 250.0 * s, y, 15.0 * s, pal().text);
             }
             y += lh;
         }
@@ -2474,7 +2519,7 @@ impl App {
         let t0 = get_time();
         let auto = if screen_dpi_scale() <= 1.0 && screen_height() > 1500.0 { 2.0 } else { 1.0 };
         // Never so big that the menu and help panels fall off the window.
-        let room = (screen_width() / 700.0).min(screen_height() / 700.0);
+        let room = (screen_width() / 700.0).min(screen_height() / 716.0);
         let mut s = (auto * self.set.scale).min(room).max(0.4);
         let size = vec2(screen_width(), screen_height());
         if self.touch {
@@ -2549,8 +2594,19 @@ impl App {
         }
         self.last_frame = t0;
 
-        clear_background(BG);
+        clear_background(pal().bg);
+        let festive = theme::xmas();
+        let snow_t = t0 + self.clock;
+        let wd = self.world() * self.zoom;
+        let board = Rect::new(self.off.x, self.off.y, wd.x, wd.y);
+        if festive {
+            self.decor.sky();
+            self.decor.snow(false, snow_t, self.s, board);
+        }
         self.draw_board();
+        if festive {
+            self.decor.snow(true, snow_t, self.s, board);
+        }
         // A press that opens a panel this frame must not also act inside it.
         let was = self.screen;
         self.draw_bars();
@@ -2690,6 +2746,15 @@ fn spawn_waker() -> Option<mpsc::Sender<f64>> {
     None
 }
 
+/// Seconds from the start of one frame of falling snow to the wake-up for the next, so that the
+/// game still sleeps most of the time.
+///
+/// On the desktop it is shorter than one refresh of a 60 Hz or 75 Hz screen. The frame then waits
+/// for the refresh, and the snow keeps step with the screen. A faster screen gets 80 frames a second.
+/// Those fall unevenly on its refreshes, by 2 ms at most, in which the fastest flake moves a tenth of
+/// a pixel. A phone draws a frame as soon as it is asked, so there the gap is a sixtieth of a second.
+const SNOW_FRAME: f64 = if plat::ANDROID { 1.0 / 60.0 } else { 0.0125 };
+
 /// Sleep between frames when nothing moves. SWEEPER_NO_SLEEP=1 turns that off and redraws every frame.
 fn sleeps() -> bool {
     (cfg!(target_os = "linux") || plat::ANDROID) && std::env::var_os("SWEEPER_NO_SLEEP").is_none()
@@ -2756,6 +2821,11 @@ async fn main() {
         let d: Vec<f32> = d.split('x').filter_map(|p| p.parse().ok()).collect();
         request_new_screen_size(d[0], d[1]);
     }
+    // --theme pine|xmas picks the colours, and --clock S looks at the snow S seconds on.
+    if let Some(t) = arg("--theme") {
+        app.set_xmas(t == "xmas");
+    }
+    app.clock = num("--clock").unwrap_or(0.0);
     // Phone tests: --touch, --density D, --insets L,T,R,B, and --touches "T d|u ID X Y; ..." for fingers
     // that go down (or move) and up T seconds after the board is ready.
     if arg("--density").is_some() || arg("--insets").is_some() {
@@ -2788,6 +2858,7 @@ async fn main() {
     let (mut frames, mut loop_ms) = (0u32, 0.0f64);
     let (mut seen, mut sum_ms, mut max_ms, mut zoom_up, mut drag_from) = (0u32, 0.0f64, 0.0f64, true, None);
     let mut last = get_time();
+    let mut spread = [0u32; 16];
     let waker = if sleeps() { spawn_waker() } else { None };
     let hooks = !args.iter().any(|a| a == "--idle") && (shot.is_some() || secs.is_some() || bench.is_some());
     let mut settled = false;
@@ -2869,6 +2940,7 @@ async fn main() {
         if ready_at.map_or(false, |r| t > r + 0.2) {
             seen += 1;
             sum_ms += (t - last) * 1000.0;
+            spread[(((t - last) * 500.0) as usize).min(spread.len() - 1)] += 1;
             max_ms = max_ms.max((t - last) * 1000.0);
         }
         last = t;
@@ -2884,6 +2956,8 @@ async fn main() {
                     b.flags, b.revealed, b.status == Status::Lost, app.focus, app.pin, app.pin2, app.off.x, app.off.y, app.screen as u8, app.scroll
                 );
                 eprintln!("after ready: {seen} frames, mean {:.3} ms, worst {max_ms:.3} ms, zoom {}", sum_ms / seen.max(1) as f64, app.zoom);
+                // How many frames took 0 to 2 ms, 2 to 4 ms and so on. The last count is 30 ms and up.
+                eprintln!("frame times in 2 ms steps: {spread:?}");
                 break;
             }
         }
@@ -2898,6 +2972,15 @@ async fn main() {
         match &waker {
             // In the background there is nothing to draw on. Coming back draws a frame by itself.
             _ if !plat::foreground() => {}
+            // Nothing moves but the snow: sleep between its frames.
+            Some(w) if wait > 0.0 && theme::xmas() => {
+                let left = SNOW_FRAME - (get_time() - app.last_frame);
+                if left > 0.0005 {
+                    let _ = w.send(left.min(wait));
+                } else {
+                    plat::ask_frame();
+                }
+            }
             Some(w) if wait > 0.0 && settled => {
                 let _ = w.send(wait);
             }

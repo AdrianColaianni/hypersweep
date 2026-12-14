@@ -10,6 +10,8 @@ cargo run --release
 
 Press F1 in the game for the controls.
 
+In December the game wears a Christmas theme with falling snow. Menu has the switch.
+
 ## Install on Arch
 
 ```
