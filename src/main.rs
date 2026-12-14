@@ -1455,6 +1455,22 @@ impl App {
         self.tapped(r)
     }
 
+    /// A button in a colour of its own, so the player can tell the bar's buttons apart at a glance.
+    fn tint_button(&self, r: Rect, label: &str, tint: Color, on: bool) -> bool {
+        let hot = self.hover.map_or(false, |p| r.contains(p) && self.clip.map_or(true, |c| c.contains(p)));
+        let (x, y, w, h) = (r.x.round(), r.y.round(), r.w.round(), r.h.round());
+        let (bg, ink) = if on {
+            (tint, BG)
+        } else {
+            (mix(BTN, tint, if hot { 0.38 } else { 0.2 }), mix(tint, TEXT, 0.45))
+        };
+        draw_rectangle(x, y, w, h, bg);
+        let bar = (3.0 * self.s).round().max(1.0);
+        draw_rectangle(x, y + h - bar, w, bar, tint);
+        self.ctext(label, r.x + r.w / 2.0, r.y + r.h / 2.0, 15.0 * self.s, ink);
+        self.tapped(r)
+    }
+
     fn draw_flag(&self, x: f32, y: f32, z: f32, c: Color) {
         let px = x + z * 0.40;
         draw_rectangle(px, y + z * 0.22, (z * 0.07).max(1.0), z * 0.58, TEXT);
@@ -1791,6 +1807,7 @@ impl App {
 
         // Buttons. A narrow phone keeps the ones used most at the bottom, under the thumb.
         const NAMES: [&str; 6] = ["Menu", "New", "Hint", "Undo", "Fit", "Help"];
+        const TINTS: [Color; 6] = [rgb(0xc4a7e7), rgb(0x9ccfd8), GOLD, RED, rgb(0x3e8fb0), rgb(0xea9a97)];
         let game = self.screen == Screen::Game;
         let row = th - it;
         let (pad, gap) = (if touch { 4.0 * s } else { 7.0 * s }, 6.0 * s);
@@ -1801,7 +1818,7 @@ impl App {
         let top: &[usize] = if narrow { &[0, 5] } else { &[0, 1, 2, 3, 4, 5] };
         for &k in top {
             let w = self.tw(NAMES[k], 15.0 * s) + if touch { 28.0 } else { 22.0 } * s;
-            if self.button(Rect::new(x, it + pad, w, row - 2.0 * pad), NAMES[k], on(k)) && game {
+            if self.tint_button(Rect::new(x, it + pad, w, row - 2.0 * pad), NAMES[k], TINTS[k], on(k)) && game {
                 clicked = Some(k);
             }
             x += w + gap;
@@ -1810,7 +1827,7 @@ impl App {
             let w = (sw - il - ir - 16.0 * s - 3.0 * gap) / 4.0;
             for (j, k) in [3, 2, 4, 1].into_iter().enumerate() {
                 let r = Rect::new(il + 8.0 * s + j as f32 * (w + gap), sh - ib - 52.0 * s, w, 46.0 * s);
-                if self.button(r, NAMES[k], on(k)) && game {
+                if self.tint_button(r, NAMES[k], TINTS[k], on(k)) && game {
                     clicked = Some(k);
                 }
             }
