@@ -115,6 +115,8 @@ pub struct Board {
     pub revealed: usize,
     pub flags: usize,
     pub exploded: Option<usize>,
+    /// A number opened with all its mines flagged opens its other neighbours, as a blank cell does.
+    pub cascade: bool,
 }
 
 pub fn counts(grid: &Grid, mine: &[bool]) -> Vec<u8> {
@@ -139,6 +141,7 @@ impl Board {
             revealed: 0,
             flags: 0,
             exploded: None,
+            cascade: false,
         }
     }
 
@@ -269,12 +272,20 @@ impl Board {
             for &j in grid.nbrs(c as usize) {
                 self.hid_adj[j as usize] -= 1;
             }
-            if self.count[c as usize] == 0 {
-                for &j in grid.nbrs(c as usize) {
-                    if self.state[j as usize] == HIDDEN {
-                        self.state[j as usize] = REVEALED;
-                        queue.push_back((j, d.saturating_add(1)));
-                    }
+            let c = c as usize;
+            if self.exploded.is_some() || !(self.count[c] == 0 || self.cascade && self.flag_adj[c] == self.count[c]) {
+                continue;
+            }
+            // A wrong flag by a number leaves a mine among the cells to open: the flood stops on it.
+            if let Some(&m) = grid.nbrs(c).iter().find(|&&j| self.state[j as usize] == HIDDEN && self.mine[j as usize]) {
+                self.exploded = Some(m as usize);
+                self.status = Status::Lost;
+                continue;
+            }
+            for &j in grid.nbrs(c) {
+                if self.state[j as usize] == HIDDEN {
+                    self.state[j as usize] = REVEALED;
+                    queue.push_back((j, d.saturating_add(1)));
                 }
             }
         }
@@ -408,6 +419,7 @@ mod tests {
                     _ => rng.below(g.n / 3 + 1),
                 };
                 let mut b = Board::new(g.clone(), mines);
+                b.cascade = round / 4 % 2 == 1;
                 let mut undo: Vec<Snapshot> = vec![];
                 let mut out = vec![];
                 // Flags before the first click.
@@ -484,6 +496,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// With the cascade on, a number opened with all its mines flagged opens its other neighbours.
+    #[test]
+    fn cascade_opens_past_flagged_numbers() {
+        let g = Arc::new(Grid::new([7, 1, 1, 1]));
+        let line = |cascade: bool, flag: usize| {
+            let mut b = Board::new(g.clone(), 1);
+            b.cascade = cascade;
+            b.place((0..7).map(|i| i == 3).collect());
+            b.toggle_flag(flag);
+            b
+        };
+        let mut out = vec![];
+        // Off: the number opens alone.
+        let mut b = line(false, 3);
+        assert!(b.reveal(2, &mut out));
+        assert_eq!((b.revealed, b.status), (1, Status::Playing));
+        // On: the flood runs on through the number, and stops at the flag.
+        let mut b = line(true, 3);
+        out.clear();
+        assert!(b.reveal(2, &mut out));
+        assert_eq!(out, [(2, 0), (1, 1), (0, 2)]);
+        assert_eq!(b.status, Status::Playing);
+        audit(&b, "left side");
+        assert!(b.reveal(4, &mut out));
+        assert_eq!((b.revealed, b.status), (6, Status::Won));
+        audit(&b, "right side");
+        // A wrong flag: the flood finds the mine.
+        let mut b = line(true, 1);
+        out.clear();
+        assert!(b.reveal(2, &mut out));
+        assert_eq!((b.revealed, b.status, b.exploded), (1, Status::Lost, Some(3)));
+        assert_eq!(out, [(2, 0)]);
+        audit(&b, "wrong flag");
     }
 
     /// Undo back past the first click must not leave the old mines in place:

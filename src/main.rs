@@ -131,6 +131,8 @@ struct Settings {
     mines: usize,
     fair: bool,
     delta: bool,
+    /// A reveal runs on through numbers that have all their mines flagged.
+    cascade: bool,
     anim: bool,
     /// The Christmas theme, if the player has picked against the season. None follows the calendar:
     /// on in December and off for the rest of the year.
@@ -153,6 +155,7 @@ impl Settings {
             mines: PRESETS[0].mines,
             fair: true,
             delta: true,
+            cascade: true,
             anim: true,
             xmas: None,
             scale: 1.0,
@@ -178,6 +181,7 @@ impl Settings {
                 "mines" => s.mines = v.parse().unwrap_or(s.mines),
                 "fair" => s.fair = v == "1",
                 "delta" => s.delta = v == "1",
+                "cascade" => s.cascade = v == "1",
                 "anim" => s.anim = v == "1",
                 "xmas" => s.xmas = Some(v == "1"),
                 "rail_left" => s.rail_left = v == "1",
@@ -201,8 +205,8 @@ impl Settings {
         }
         let d = self.dims;
         let mut out = format!(
-            "dims={}x{}x{}x{}\nmines={}\nfair={}\ndelta={}\nanim={}\nscale={}\nhold={}\nrail_left={}\n",
-            d[0], d[1], d[2], d[3], self.mines, self.fair as u8, self.delta as u8, self.anim as u8, self.scale, self.hold, self.rail_left as u8
+            "dims={}x{}x{}x{}\nmines={}\nfair={}\ndelta={}\ncascade={}\nanim={}\nscale={}\nhold={}\nrail_left={}\n",
+            d[0], d[1], d[2], d[3], self.mines, self.fair as u8, self.delta as u8, self.cascade as u8, self.anim as u8, self.scale, self.hold, self.rail_left as u8
         );
         if let Some(on) = self.xmas {
             out += &format!("xmas={}\n", on as u8);
@@ -661,13 +665,20 @@ impl App {
             return;
         }
         self.push_undo();
+        self.board.cascade = self.set.cascade;
         let mut out = vec![];
-        let changed = if self.board.state[i] == REVEALED {
+        let was_open = self.board.state[i] == REVEALED;
+        let changed = if was_open {
             self.board.chord(i, &mut out)
         } else {
             self.board.reveal(i, &mut out)
         };
         if changed {
+            // A mine the click did not touch: the cascade ran into it past a wrong flag.
+            let direct = |e: usize| if was_open { self.board.grid.nbrs(i).contains(&(e as u32)) } else { e == i };
+            if self.board.exploded.is_some_and(|e| !direct(e)) {
+                self.say("A wrong flag set off a mine.");
+            }
             self.after_move(&out);
         } else {
             self.undo.pop();
@@ -704,6 +715,8 @@ impl App {
                 self.push_undo();
                 self.board.place(g.mine);
                 self.first = Some(first);
+                // A flag set before the first click is a guess. The first click must stay safe.
+                self.board.cascade = false;
                 let mut out = vec![];
                 self.board.reveal(first, &mut out);
                 self.after_move(&out);
@@ -2269,14 +2282,15 @@ impl App {
         let opts = [
             ("No-guess boards", self.set.fair),
             ("Numbers show mines left to flag", self.set.delta),
+            ("Cascade past flagged numbers", self.set.cascade),
+            ("Landscape buttons on the left", self.set.rail_left),
             ("Animations", self.set.anim),
             ("Christmas theme", theme::xmas()),
-            ("Landscape buttons on the left", self.set.rail_left),
         ];
         // Two options share a line where each fits in half the width: a box, a gap and its name.
         let room = self.sheet_w() - 28.0 * s - gap;
         let fits = |o: &[(&str, bool)]| o.iter().all(|o| bh + 14.0 * s + self.tw(o.0, 15.0 * s) <= room / 2.0);
-        let pair = [land && fits(&opts[..2]), fits(&opts[2..4]), false];
+        let pair = [land && fits(&opts[..2]), land && fits(&opts[2..4]), fits(&opts[4..])];
         let option_lines = opts.len() - pair.iter().filter(|p| **p).count();
         let content = rows * (ph + gap)
             + 30.0 * s
@@ -2385,9 +2399,10 @@ impl App {
                 match k {
                     0 => self.set.fair = !on,
                     1 => self.set.delta = !on,
-                    2 => self.set.anim = !on,
-                    3 => self.set_xmas(!on),
-                    _ => self.set.rail_left = !on,
+                    2 => self.set.cascade = !on,
+                    3 => self.set.rail_left = !on,
+                    4 => self.set.anim = !on,
+                    _ => self.set_xmas(!on),
                 }
                 self.set.save();
             }
@@ -2563,7 +2578,7 @@ impl App {
         }
         let s = self.s;
         let row = 38.0 * s;
-        let r = self.panel(600.0 * s, 20.0 * s + row * (PRESETS.len() as f32 + 10.2), "Boards and settings");
+        let r = self.panel(600.0 * s, 20.0 * s + row * (PRESETS.len() as f32 + 11.1), "Boards and settings");
         let (x, w) = (r.x + 20.0 * s, r.w - 40.0 * s);
         let mut y = r.y + 56.0 * s;
         let small = 13.0 * s;
@@ -2659,6 +2674,7 @@ impl App {
         let opts = [
             ("No-guess boards: always solvable by logic", self.set.fair),
             ("Numbers show mines left to flag", self.set.delta),
+            ("Cascade past numbers with all mines flagged", self.set.cascade),
             ("Animations", self.set.anim),
             ("Christmas theme", theme::xmas()),
         ];
@@ -2670,7 +2686,8 @@ impl App {
                 match k {
                     0 => self.set.fair = !on,
                     1 => self.set.delta = !on,
-                    2 => self.set.anim = !on,
+                    2 => self.set.cascade = !on,
+                    3 => self.set.anim = !on,
                     _ => self.set_xmas(!on),
                 }
                 self.set.save();
