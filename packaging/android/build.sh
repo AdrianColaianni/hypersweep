@@ -88,6 +88,12 @@ for f in "$here"/inject/*.java; do
         || die "miniquad's MainActivity.java has no '//% $mark' mark. Did miniquad change?"
     script+=("-e" "/^ *\/\/% $mark\$/r $f")
 done
+# The game outlives an activity: see quad_main in lib.rs. So drop the call that
+# tells miniquad to stop its loop when an activity is destroyed.
+stop='QuadNative.activityOnDestroy();'
+grep -q "^ *$stop\$" "$miniquad/java/MainActivity.java" \
+    || die "miniquad's MainActivity.java has no '$stop'. Did miniquad change?"
+script+=("-e" "/^ *$stop\$/d")
 sed "${script[@]}" "$miniquad/java/MainActivity.java" > "$pkg_dir/MainActivity.java"
 javac -nowarn -Xlint:-options -source 11 -target 11 -encoding UTF-8 \
     -classpath "$platform_jar" -d "$out/classes" $(find "$out/java" -name '*.java')
