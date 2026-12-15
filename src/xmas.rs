@@ -213,6 +213,11 @@ impl Decor {
         }
     }
 
+    /// One large snow crystal, `size` across and turned by `turn`.
+    pub fn flake(&self, cx: f32, cy: f32, size: f32, turn: f32, a: f32) {
+        self.put(if size > 40.0 { FLAKE_L } else { FLAKE_S }, cx, cy, size, size, turn, fade(SNOW, a));
+    }
+
     /// Snow that lies on a ledge from `x0` to `x1` at height `y`, in lumps up to `high` tall.
     pub fn cap(&self, x0: f32, x1: f32, y: f32, high: f32, s: f32, seed: u32) {
         let w = x1 - x0;

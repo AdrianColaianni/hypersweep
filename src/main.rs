@@ -155,7 +155,7 @@ impl Settings {
             scale: 1.0,
             hold: 0.35,
             best: HashMap::new(),
-            readonly: std::env::args().any(|a| ["--shot", "--preset", "--dims", "--bench", "--secs", "--touches", "--theme"].contains(&a.as_str())),
+            readonly: std::env::args().any(|a| ["--shot", "--preset", "--dims", "--bench", "--secs", "--touches", "--theme", "--away"].contains(&a.as_str())),
             first_run: false,
         };
         let Ok(text) = std::fs::read_to_string(config_path()) else {
@@ -235,6 +235,17 @@ struct App {
     decor: xmas::Decor,
     /// True if the last frame drew a dot that moves: see `idle_frame`.
     dots_live: bool,
+    /// Desktop: what tells whether the window has the keyboard focus.
+    focus_watch: FocusWatch,
+    /// Desktop: the focus is elsewhere and a game is in progress, so its clock is stopped and its board is hidden.
+    paused: bool,
+    /// The mouse and keys do nothing: the game is paused, or has just come back. The click that
+    /// brings the focus back must not open a cell.
+    mute: bool,
+    /// When the game was last seen paused.
+    paused_at: f64,
+    /// A test run shows the game as if the focus were elsewhere.
+    force_away: bool,
     /// Seconds added to the clock that moves the snow. Tests set it to look at another moment.
     clock: f64,
     set: Settings,
@@ -338,6 +349,11 @@ impl App {
             seed: 0,
             decor: xmas::Decor::new(),
             dots_live: false,
+            focus_watch: FocusWatch::new(),
+            paused: false,
+            mute: false,
+            paused_at: 0.0,
+            force_away: false,
             clock: 0.0,
             gen: None,
             fair: None,
@@ -1841,6 +1857,19 @@ impl App {
         }
     }
 
+    /// What stands where the board was while the game is paused. The clock is stopped, so the
+    /// player must not be able to go on thinking about the cells.
+    fn draw_cover(&self, t: f64) {
+        let s = self.s;
+        let (top, bot) = (self.top_h() + self.decor_h().0, screen_height() - self.bot_h());
+        let (cx, cy) = ((screen_width() + self.inset[0] - self.inset[2]) / 2.0, (top + bot) / 2.0);
+        if theme::xmas() {
+            self.decor.flake(cx, cy - 66.0 * s, 84.0 * s, (t * 0.12).rem_euclid(std::f64::consts::TAU) as f32, 0.55);
+        }
+        self.ctext("Paused", cx, cy, 30.0 * s, pal().text);
+        self.ctext("Resumes when this window has focus", cx, cy + 32.0 * s, 14.0 * s, pal().dim);
+    }
+
     fn draw_bars(&mut self) {
         let s = self.s;
         let (sw, sh, th, bh) = (screen_width(), screen_height(), self.top_h(), self.bot_h());
@@ -1942,6 +1971,7 @@ impl App {
                     vec!["Game over.  U: undo   N: new game".to_string(), "Game over.  U: undo".to_string(), "Game over".to_string()],
                     pal().red,
                 ),
+                Status::Playing if self.paused => (vec!["Paused".to_string()], pal().gold),
                 Status::Playing => (
                     vec![format!("{size}  -  {left} cells to open{fair}"), format!("{left} cells to open{fair}"), format!("{left} to open")],
                     pal().dim,
@@ -1965,7 +1995,8 @@ impl App {
             // The top bar of a narrow phone has no room for the full line.
             Some((forms[0].clone(), col))
         } else {
-            self.focus.map(|f| {
+            // Facts about a cell are part of the board, which a paused game hides.
+            self.focus.filter(|_| !self.paused).map(|f| {
                 let c = b.grid.coords(f);
                 let mut t = format!("x{} y{} z{} w{}", c[0] + 1, c[1] + 1, c[2] + 1, c[3] + 1);
                 let num = |c: usize| b.state[c] == REVEALED && b.count[c] > 0;
@@ -2578,8 +2609,24 @@ impl App {
                 (f.fired, f.drag, f.board) = (true, false, false);
             }
         }
-        self.pointers();
-        self.input();
+        // Desktop: a game in progress stops when the keyboard focus goes to another window.
+        let focused = self.focus_watch.focused() && !self.force_away;
+        let paused = !plat::ANDROID && !focused && self.board.status == Status::Playing && self.screen == Screen::Game;
+        let was_paused = std::mem::replace(&mut self.paused, paused);
+        let held = [MouseButton::Left, MouseButton::Right, MouseButton::Middle].into_iter().any(is_mouse_button_down);
+        if paused {
+            (self.mute, self.paused_at) = (true, t0);
+        } else if self.mute && !held && t0 - self.paused_at > 0.2 {
+            // A click made as the board comes back was aimed at the cover, so it does nothing either.
+            self.mute = false;
+        }
+        if self.mute {
+            // Nothing can be seen, so nothing may be clicked. The view stays as it was.
+            (self.tap, self.hover, self.press, self.finger, self.pinch) = (None, None, None, None, None);
+        } else {
+            self.pointers();
+            self.input();
+        }
         let dt = (t0 - self.last_frame).clamp(0.0, 0.05) as f32;
         if self.fling != Vec2::ZERO {
             // A flick carries the board, or a panel, on for a moment.
@@ -2607,7 +2654,7 @@ impl App {
         self.scroll = self.scroll.clamp(0.0, self.scroll_max);
         self.clamp_view();
         self.last_mouse = Vec2::from(mouse_position());
-        if self.board.status == Status::Playing && self.screen == Screen::Game && plat::foreground() {
+        if self.board.status == Status::Playing && self.screen == Screen::Game && plat::foreground() && !paused && !was_paused {
             // An idle game draws about once a second, so a long gap between frames is normal.
             // `get_frame_time` lags a frame behind, which would show each new second a frame late.
             self.elapsed += (t0 - self.last_frame).min(1.5);
@@ -2618,12 +2665,18 @@ impl App {
         let festive = theme::xmas();
         let snow_t = t0 + self.clock;
         let wd = self.world() * self.zoom;
-        let board = Rect::new(self.off.x, self.off.y, wd.x, wd.y);
+        // With no board on show, no flake has numbers to keep clear of.
+        let board = if paused { Rect::new(0.0, 0.0, 0.0, 0.0) } else { Rect::new(self.off.x, self.off.y, wd.x, wd.y) };
         if festive {
             self.decor.sky();
             self.decor.snow(false, snow_t, self.s, board);
         }
-        self.draw_board();
+        if paused {
+            self.dots_live = false;
+            self.draw_cover(snow_t);
+        } else {
+            self.draw_board();
+        }
         if festive {
             self.decor.snow(true, snow_t, self.s, board);
         }
@@ -2672,12 +2725,105 @@ impl App {
         let mut t: f64 = if plat::ANDROID { 30.0 } else { 0.25 };
         if self.board.status == Status::Playing && self.screen == Screen::Game {
             t = t.min(1.0 - self.elapsed.fract());
+            if !plat::ANDROID {
+                // No frame is drawn for a change of focus, so look for one ten times a second:
+                // the clock then stops, or starts again, within a tenth of a second.
+                t = t.min(0.1);
+            }
         }
         if now < self.msg_until {
             t = t.min(self.msg_until - now);
         }
         t + 0.002
     }
+}
+
+/// Tells whether the game's window has the keyboard focus. Only the desktop asks.
+///
+/// miniquad passes on X11's focus events, but those also come when the focus has not moved: a
+/// window manager that takes a key for itself, as dwm does for each of its shortcuts, grabs the
+/// keyboard, and X tells the window its focus is gone until the key is let go. The game must not
+/// pause for that. So while the events say the focus is here, this asks X which window has it and
+/// keeps the answer as the game's own window. Once an event says the focus is gone, it is gone only
+/// if X now names some other window, for a grab leaves the focus where it was.
+struct FocusWatch {
+    /// The id macroquad gave for hearing miniquad's events. None on a phone.
+    events: Option<usize>,
+    /// What the focus events say.
+    here: bool,
+    /// The window X named the last time the events said the focus was here, and the game's own
+    /// window: the one X named twice running. A lone answer may come just after the focus left.
+    last: Option<u64>,
+    own: Option<u64>,
+}
+
+impl miniquad::EventHandler for FocusWatch {
+    fn update(&mut self) {}
+    fn draw(&mut self) {}
+    fn window_minimized_event(&mut self) {
+        self.here = false;
+    }
+    fn window_restored_event(&mut self) {
+        self.here = true;
+    }
+}
+
+impl FocusWatch {
+    fn new() -> FocusWatch {
+        let events = (!plat::ANDROID).then(macroquad::input::utils::register_input_subscriber);
+        FocusWatch { events, here: true, last: None, own: None }
+    }
+
+    /// Call once a frame, from the thread that draws.
+    fn focused(&mut self) -> bool {
+        let Some(id) = self.events else { return true };
+        macroquad::input::utils::repeat_all_miniquad_input(self, id);
+        let now = x_focus();
+        if self.here {
+            if now.is_some() && now == self.last {
+                self.own = now;
+            }
+            self.last = now;
+            return true;
+        }
+        self.last = None;
+        self.own.is_some() && now == self.own
+    }
+}
+
+/// The window that has the keyboard focus, as X11 numbers it. None with no X11 to ask.
+#[cfg(target_os = "linux")]
+fn x_focus() -> Option<u64> {
+    use macroquad::miniquad::native::module::Module;
+    use std::ffi::{c_int, c_ulong, c_void};
+    type Dpy = *mut c_void;
+    type GetFocus = unsafe extern "C" fn(Dpy, *mut c_ulong, *mut c_int) -> c_int;
+    thread_local! {
+        // The game's own connection to the X server, and Xlib's call. Found on the first use.
+        static X: Option<(Dpy, GetFocus)> = unsafe {
+            (|| {
+                let x11 = Module::load("libX11.so.6").ok()?;
+                let gl = Module::load("libGL.so.1").ok()?;
+                let current: unsafe extern "C" fn() -> Dpy = gl.get_symbol("glXGetCurrentDisplay").ok()?;
+                let get: GetFocus = x11.get_symbol("XGetInputFocus").ok()?;
+                // The libraries stay loaded for the life of the game.
+                std::mem::forget((x11, gl));
+                let dpy = current();
+                (!dpy.is_null()).then_some((dpy, get))
+            })()
+        };
+    }
+    X.with(|x| {
+        let (dpy, get) = (*x)?;
+        let (mut win, mut revert): (c_ulong, c_int) = (0, 0);
+        unsafe { get(dpy, &mut win, &mut revert) };
+        Some(win as u64)
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn x_focus() -> Option<u64> {
+    None
 }
 
 /// Starts a thread that wakes the sleeping event loop a given number of seconds after each message.
@@ -2864,6 +3010,8 @@ async fn main() {
         app.set_xmas(t == "xmas");
     }
     app.clock = num("--clock").unwrap_or(0.0);
+    // --away shows the game as it is with the keyboard focus elsewhere.
+    app.force_away = args.iter().any(|a| a == "--away");
     // Phone tests: --touch, --density D, --insets L,T,R,B, and --touches "T d|u ID X Y; ..." for fingers
     // that go down (or move) and up T seconds after the board is ready.
     if arg("--density").is_some() || arg("--insets").is_some() {
@@ -2990,8 +3138,8 @@ async fn main() {
                 eprintln!("frames {frames}, whole loop {loop_ms:.3} ms, update+draw calls {:.3} ms", app.frame_ms);
                 let b = &app.board;
                 eprintln!(
-                    "state: flags {} open {} lost {} focus {:?} pins {:?} {:?} off {} {} screen {} scroll {}",
-                    b.flags, b.revealed, b.status == Status::Lost, app.focus, app.pin, app.pin2, app.off.x, app.off.y, app.screen as u8, app.scroll
+                    "state: flags {} open {} lost {} focus {:?} pins {:?} {:?} off {} {} screen {} scroll {} paused {} clock {:.2} focus events {}",
+                    b.flags, b.revealed, b.status == Status::Lost, app.focus, app.pin, app.pin2, app.off.x, app.off.y, app.screen as u8, app.scroll, app.paused, app.elapsed, app.focus_watch.here
                 );
                 eprintln!("after ready: {seen} frames, mean {:.3} ms, worst {max_ms:.3} ms, zoom {}", sum_ms / seen.max(1) as f64, app.zoom);
                 // How many frames took 0 to 2 ms, 2 to 4 ms and so on. The last count is 30 ms and up.
