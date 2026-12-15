@@ -23,7 +23,7 @@ To test with no phone, add:
 ## Build and install
 
     packaging/android/build.sh
-    adb install -r target/android/hypersweep-1.0.0.apk
+    adb install -r target/android/hypersweep-1.1.0.apk
 
 The script prints the path of the APK as its last line. Settings, all optional:
 
@@ -46,7 +46,7 @@ a phone takes an update only if the same key signed it.
         -no-boot-anim -no-snapshot -gpu swiftshader_indirect &
     adb wait-for-device
     ABIS=x86_64 DEBUG=1 packaging/android/build.sh
-    adb install -r target/android/hypersweep-1.0.0.apk
+    adb install -r target/android/hypersweep-1.1.0.apk
     adb shell am start -n org.hypersweep.game/.MainActivity
     adb exec-out screencap -p > shot.png
     adb emu kill
