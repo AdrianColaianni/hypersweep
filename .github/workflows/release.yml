@@ -1,0 +1,91 @@
+# Builds the APK and the Arch package for a version tag, and puts both on a GitHub release.
+#
+#   git tag -a v1.3.0 -m "Hypersweep 1.3.0"
+#   git push origin master v1.3.0
+#
+# The secret KEYSTORE_B64 holds the key that signs the APK:
+#
+#   base64 -w0 ~/.android/debug.keystore | gh secret set KEYSTORE_B64
+#
+# A phone takes an update only if the same key signed it, so every release must use that key.
+# Set the secret KEYSTORE_PASS too if the key's password is not "android".
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag names the version in Cargo.toml
+        run: |
+          version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME but Cargo.toml says $version."
+            exit 1
+          fi
+      - name: Fetch the signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          # With no key, build.sh would make a new one, and no phone would take the update.
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::The secret KEYSTORE_B64 is not set."
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+      - name: Build
+        env:
+          KEYSTORE: ${{ runner.temp }}/release.keystore
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          # The runner also has beta platforms, and build.sh would take the newest.
+          PLATFORM: android-37.2
+        run: packaging/android/build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: apk
+          path: target/android/hypersweep-*.apk
+          if-no-files-found: error
+
+  arch:
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    steps:
+      - name: Install what the build needs
+        run: pacman -Syu --noconfirm --needed git rust libx11 libxi libxkbcommon libglvnd
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          # makepkg refuses to run as root.
+          useradd -m build
+          chown -R build .
+          cd packaging/arch
+          runuser -u build -- env HOME=/home/build makepkg -p PKGBUILD.release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: arch
+          path: packaging/arch/hypersweep-*.pkg.tar.zst
+          if-no-files-found: error
+
+  release:
+    needs: [apk, arch]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "Hypersweep ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag

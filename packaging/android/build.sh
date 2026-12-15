@@ -34,8 +34,8 @@ for d in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}" /opt/android-ndk $(ls -
 done
 [ -n "$ndk" ] || die "no Android NDK found. Set ANDROID_NDK_HOME."
 tools=$(ls -d "$sdk"/build-tools/* | sort -V | tail -n 1)
-platform_jar=$(ls "$sdk"/platforms/*/android.jar 2>/dev/null | sort -V | tail -n 1)
-[ -n "$platform_jar" ] || die "no SDK platform found in $sdk/platforms."
+platform_jar=$(ls "$sdk"/platforms/${PLATFORM:-*}/android.jar 2>/dev/null | sort -V | tail -n 1)
+[ -n "$platform_jar" ] || die "no SDK platform ${PLATFORM:-} found in $sdk/platforms."
 bin=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin
 for t in "$tools/aapt2" "$tools/d8" "$tools/zipalign" "$tools/apksigner"; do
     [ -x "$t" ] || die "missing $t"

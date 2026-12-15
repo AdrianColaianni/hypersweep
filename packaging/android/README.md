@@ -32,6 +32,7 @@ The script prints the path of the APK as its last line. Settings, all optional:
 | `ABIS="arm64-v8a"` | Build for fewer kinds of processor. |
 | `DEBUG=1` | Mark the app debuggable, so `adb shell run-as org.hypersweep.game ls files` works. |
 | `TARGET_SDK`, `MIN_SDK` | Default 36 and 23. |
+| `PLATFORM="android-37.2"` | Compile against this SDK platform. The default is the newest one installed. |
 | `KEYSTORE`, `KEYSTORE_PASS` | Sign with your own key. |
 
 With no `KEYSTORE`, the script signs with the debug key in

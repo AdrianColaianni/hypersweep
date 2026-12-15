@@ -6,3 +6,4 @@
 # makepkg output
 /packaging/arch/*
 !/packaging/arch/PKGBUILD
+!/packaging/arch/PKGBUILD.release
