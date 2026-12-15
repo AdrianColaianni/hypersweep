@@ -161,8 +161,7 @@ pub fn pal() -> &'static Pal {
 
 /// True in December, by the clock in UTC. The Christmas theme starts switched on then.
 pub fn december() -> bool {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    month((secs / 86400) as i64) == 12
+    month((macroquad::miniquad::date::now() / 86400.0) as i64) == 12
 }
 
 /// The month, 1 to 12, of a day counted from 1970-01-01.

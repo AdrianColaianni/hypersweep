@@ -1,19 +1,62 @@
-//! What differs between the desktop and Android.
+//! What differs between the desktop, Android and the web.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
 /// True on a phone or tablet build.
 pub const ANDROID: bool = cfg!(target_os = "android");
 
+/// True on a build for a web page.
+pub const WEB: bool = cfg!(target_arch = "wasm32");
+
 /// The folder that holds the `config` and `save` files.
-#[cfg(not(target_os = "android"))]
-pub fn data_dir() -> PathBuf {
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+fn data_dir() -> PathBuf {
     let base = std::env::var("XDG_CONFIG_HOME")
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"));
     base.join("hypersweep")
+}
+
+/// The text of one of the game's files, `config` or `save`. None if there is no such file.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read(name: &str) -> Option<String> {
+    std::fs::read_to_string(data_dir().join(name)).ok()
+}
+
+/// Writes one of the game's files.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write(name: &str, text: &str) {
+    let dir = data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join(name), text);
+}
+
+/// Removes one of the game's files.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn remove(name: &str) {
+    let _ = std::fs::remove_file(data_dir().join(name));
+}
+
+/// Runs a job beside the game loop, so the picture keeps moving while it works.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn spawn(job: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(job);
+}
+
+/// Seconds since some fixed moment, for timing work.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn clock() -> f64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
+}
+
+/// True where a finger is the main pointer. The game then starts with its phone controls.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn fingers() -> bool {
+    ANDROID
 }
 
 /// Screen pixels per dp. 1.0 on the desktop, where the window system scales for us.
@@ -29,7 +72,7 @@ pub fn insets() -> [f32; 4] {
 }
 
 /// A short buzz, for when a held finger opens a cell.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 pub fn haptic() {}
 
 /// False while the app is in the background. Always true on the desktop.
@@ -45,13 +88,112 @@ pub fn ask_frame() {
 }
 
 /// The game loop calls this as each frame starts.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 pub fn frame_began() {}
 
 /// Finger events since the last call. Only a phone has any: see the Android version.
 #[cfg(not(target_os = "android"))]
 pub fn take_touches() -> Vec<(u8, u64, f32, f32)> {
     vec![]
+}
+
+// Web side. The page's half is packaging/web/plugin.js, which gives the `hs_` calls below.
+
+#[cfg(target_arch = "wasm32")]
+mod web {
+    use std::cell::RefCell;
+
+    #[link(wasm_import_module = "env")]
+    extern "C" {
+        /// Looks a file up in the browser's local storage and holds its text. Returns the length
+        /// of the text in bytes, or -1 if there is no such file.
+        pub fn hs_read(name: *const u8, name_len: usize) -> i32;
+        /// Copies the held text to `to`.
+        pub fn hs_take(to: *mut u8);
+        pub fn hs_write(name: *const u8, name_len: usize, text: *const u8, text_len: usize);
+        pub fn hs_remove(name: *const u8, name_len: usize);
+        /// Asks for a frame `ms` milliseconds from now. A newer call replaces the wait.
+        pub fn hs_wake(ms: f64);
+        /// 1 if the main pointer is a finger.
+        pub fn hs_coarse() -> i32;
+        pub fn hs_buzz();
+    }
+
+    thread_local! {
+        /// The job that the next frame runs first. See `spawn`.
+        pub static JOB: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// miniquad's loader checks this against the `version` in plugin.js and warns if they differ.
+    /// Raise both when the `hs_` calls change.
+    #[no_mangle]
+    extern "C" fn hypersweep_crate_version() -> u32 {
+        1
+    }
+}
+
+/// The text of one of the game's files, `config` or `save`. None if there is no such file.
+/// A web page has no files: the browser's local storage keeps them, apart for each site.
+#[cfg(target_arch = "wasm32")]
+pub fn read(name: &str) -> Option<String> {
+    let len = unsafe { web::hs_read(name.as_ptr(), name.len()) };
+    let mut text = vec![0u8; usize::try_from(len).ok()?];
+    unsafe { web::hs_take(text.as_mut_ptr()) };
+    String::from_utf8(text).ok()
+}
+
+/// Writes one of the game's files. A browser that keeps no storage drops it.
+#[cfg(target_arch = "wasm32")]
+pub fn write(name: &str, text: &str) {
+    unsafe { web::hs_write(name.as_ptr(), name.len(), text.as_ptr(), text.len()) };
+}
+
+/// Removes one of the game's files.
+#[cfg(target_arch = "wasm32")]
+pub fn remove(name: &str) {
+    unsafe { web::hs_remove(name.as_ptr(), name.len()) };
+}
+
+/// A web page has one thread, so the job cannot run beside the game loop. It runs as the next
+/// frame begins, once this frame has shown that the work is under way.
+#[cfg(target_arch = "wasm32")]
+pub fn spawn(job: impl FnOnce() + Send + 'static) {
+    web::JOB.with(|j| *j.borrow_mut() = Some(Box::new(job)));
+}
+
+/// The game loop calls this as each frame starts.
+#[cfg(target_arch = "wasm32")]
+pub fn frame_began() {
+    let job = web::JOB.with(|j| j.borrow_mut().take());
+    if let Some(job) = job {
+        job();
+    }
+}
+
+/// Seconds since some fixed moment, for timing work. The web has no `Instant`: this is the
+/// browser's clock, which counts in milliseconds.
+#[cfg(target_arch = "wasm32")]
+pub fn clock() -> f64 {
+    macroquad::miniquad::date::now()
+}
+
+/// True where a finger is the main pointer: the browser of a phone or tablet.
+#[cfg(target_arch = "wasm32")]
+pub fn fingers() -> bool {
+    unsafe { web::hs_coarse() != 0 }
+}
+
+/// A short buzz, for when a held finger opens a cell. Not every browser can.
+#[cfg(target_arch = "wasm32")]
+pub fn haptic() {
+    unsafe { web::hs_buzz() };
+}
+
+/// Asks for one frame this many seconds from now, from a loop that sleeps between frames.
+/// A newer call replaces the wait.
+#[cfg(target_arch = "wasm32")]
+pub fn wake_in(secs: f64) {
+    unsafe { web::hs_wake(secs * 1000.0) };
 }
 
 // Android side. The Java half is in packaging/android/java: MainActivity pushes the numbers
@@ -229,7 +371,7 @@ mod android {
 
 /// The app's own files folder, from Context.getFilesDir().
 #[cfg(target_os = "android")]
-pub fn data_dir() -> PathBuf {
+fn data_dir() -> PathBuf {
     android::DATA_DIR.get().cloned().unwrap_or_else(|| PathBuf::from("/data/data/org.hypersweep.game/files"))
 }
 

@@ -1,7 +1,8 @@
 //! A logic solver. It powers hints and builds boards that need no guessing.
 
 use crate::board::{counts, Board, Grid, REVEALED};
-use std::time::{Duration, Instant};
+use crate::plat;
+use std::time::Duration;
 
 const UNK: u8 = 0; // nothing known
 const REV: u8 = 1; // open, number known
@@ -467,7 +468,7 @@ const PLAIN_TRIES: u32 = 2;
 /// The seed fixes the result only when no try runs into the time limit.
 pub fn generate(g: &Grid, mines: usize, first: usize, seed: u64, no_guess: bool, budget: Duration) -> Generated {
     let mut rng = Rng(seed);
-    let start = Instant::now();
+    let (start, budget) = (plat::clock(), budget.as_secs_f64());
     let mut best: Option<(usize, Vec<bool>)> = None;
     let mut attempts = 0;
     loop {
@@ -499,7 +500,7 @@ pub fn generate(g: &Grid, mines: usize, first: usize, seed: u64, no_guess: bool,
             if proven && best.as_ref().map_or(true, |b| s.opened > b.0) {
                 best = Some((s.opened, mine.clone()));
             }
-            if start.elapsed() > budget {
+            if plat::clock() - start > budget {
                 return Generated { mine: best.unwrap().1, fair: false, attempts };
             }
             if attempts <= PLAIN_TRIES || !s.unblock(&mut mine, &mut rng) {
@@ -918,7 +919,7 @@ mod checks {
         }
         // A first click that sees the whole board can never be fair: say so at once.
         let g = Grid::new([2, 2, 2, 2]);
-        let t = Instant::now();
+        let t = std::time::Instant::now();
         let gen = generate(&g, 5, 3, 1, true, Duration::from_secs(30));
         assert!(!gen.fair && gen.attempts == 1 && t.elapsed() < Duration::from_secs(5));
     }

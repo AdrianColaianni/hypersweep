@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Hypersweep</title>
+<meta name="description" content="Minesweeper on a 4D grid">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#191724">
+<link rel="icon" href="icon.png">
+<link rel="apple-touch-icon" href="icon.png">
+<style>
+/* The game fills the page. The colour is the game's own background, shown while it loads. */
+html, body { margin: 0; height: 100%; overflow: hidden; background: #191724; }
+canvas {
+    position: fixed; left: 0; top: 0; width: 100%; height: 100%; height: 100dvh;
+    outline: none; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+}
+</style>
+</head>
+<body>
+<!-- miniquad's loader looks for this id. The tabindex lets the canvas take keys. -->
+<canvas id="glcanvas" tabindex="1"></canvas>
+<!-- build.sh puts a number made from both files after each "v=", so a browser never pairs an old one with a new one. -->
+<script src="hypersweep.js?v=BUILD"></script>
+<script>load("hypersweep.wasm?v=BUILD");</script>
+</body>
+</html>

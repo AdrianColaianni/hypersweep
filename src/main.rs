@@ -139,10 +139,6 @@ struct Settings {
     first_run: bool,
 }
 
-fn config_path() -> std::path::PathBuf {
-    plat::data_dir().join("config")
-}
-
 impl Settings {
     fn load() -> Settings {
         let mut s = Settings {
@@ -158,7 +154,7 @@ impl Settings {
             readonly: std::env::args().any(|a| ["--shot", "--preset", "--dims", "--bench", "--secs", "--touches", "--theme", "--away"].contains(&a.as_str())),
             first_run: false,
         };
-        let Ok(text) = std::fs::read_to_string(config_path()) else {
+        let Some(text) = plat::read("config") else {
             s.first_run = true;
             return s;
         };
@@ -207,11 +203,7 @@ impl Settings {
         for (k, v) in keys {
             out += &format!("best.{k}={v}\n");
         }
-        let path = config_path();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(path, out);
+        plat::write("config", &out);
     }
 }
 
@@ -392,7 +384,7 @@ impl App {
             quit: false,
             frame_ms: 0.0,
             show_perf: false,
-            touch: plat::ANDROID || std::env::args().any(|a| a == "--touch") || std::env::var_os("HYPERSWEEP_TOUCH").is_some(),
+            touch: plat::fingers() || std::env::args().any(|a| a == "--touch") || std::env::var_os("HYPERSWEEP_TOUCH").is_some(),
             density: 1.0,
             inset: [0.0; 4],
             tap: None,
@@ -431,10 +423,6 @@ impl App {
 
     // ---------- saved game ----------
 
-    fn save_path() -> std::path::PathBuf {
-        config_path().with_file_name("save")
-    }
-
     /// Writes the game in progress, or removes the file when there is none.
     fn save_game(&self) {
         if self.set.readonly {
@@ -442,7 +430,7 @@ impl App {
         }
         let b = &self.board;
         if !b.placed || b.over() || b.revealed == 0 {
-            let _ = std::fs::remove_file(Self::save_path());
+            plat::remove("save");
             return;
         }
         let d = b.grid.dims;
@@ -461,11 +449,7 @@ impl App {
         out.push('\n');
         out.extend(b.state.iter().map(|&c| (b'0' + c) as char));
         out.push('\n');
-        let path = Self::save_path();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(path, out);
+        plat::write("save", &out);
     }
 
     /// Picks up the game left open last time. A file that does not add up is ignored.
@@ -473,7 +457,7 @@ impl App {
         if self.set.readonly {
             return None;
         }
-        let text = std::fs::read_to_string(Self::save_path()).ok()?;
+        let text = plat::read("save")?;
         let mut lines = text.lines();
         let head: Vec<&str> = lines.next()?.split(' ').collect();
         if head.len() != 9 || head[0] != "1" {
@@ -650,11 +634,10 @@ impl App {
             let (tx, rx) = mpsc::channel();
             let grid = self.board.grid.clone();
             let (mines, fair) = (self.board.mines, self.set.fair);
-            self.seed = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(1, |d| d.as_nanos() as u64);
+            // The time of day in nanoseconds. A browser's clock steps a millisecond at a time.
+            self.seed = (miniquad::date::now() * 1e9) as u64;
             let seed = self.seed;
-            std::thread::spawn(move || {
+            plat::spawn(move || {
                 let _ = tx.send(generate(&grid, mines, i, seed, fair, Duration::from_millis(1200)));
             });
             self.gen = Some((rx, i));
@@ -1059,11 +1042,13 @@ impl App {
             }
             down = self.fingers.clone();
         } else {
+            // macroquad scales the mouse to the window's own units, but not the fingers.
+            let dpi = screen_dpi_scale();
             for t in touches() {
                 match t.phase {
-                    TouchPhase::Ended => ended.push((t.id, t.position)),
+                    TouchPhase::Ended => ended.push((t.id, t.position / dpi)),
                     TouchPhase::Cancelled => {}
-                    _ => down.push((t.id, t.position)),
+                    _ => down.push((t.id, t.position / dpi)),
                 }
             }
             // On a desktop the left mouse button stands in for one finger.
@@ -1247,7 +1232,8 @@ impl App {
 
     fn input(&mut self) {
         let ctrl = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl);
-        if is_key_pressed(KeyCode::F11) && !plat::ANDROID {
+        // A browser has its own F11, and the game fills the page.
+        if is_key_pressed(KeyCode::F11) && !plat::ANDROID && !plat::WEB {
             // Not tracked across frames by macroquad, so keep our own flag in `repeat`.
             let on = self.repeat.remove(&KeyCode::F11).is_none();
             if on {
@@ -2503,7 +2489,9 @@ impl App {
         }
         y += row + 6.0 * s;
 
-        let half = (w - 10.0 * s) / 3.0;
+        // A web page has nothing to quit: the player shuts the tab.
+        let across = if plat::WEB { 2.0 } else { 3.0 };
+        let half = (w - (across - 1.0) * 5.0 * s) / across;
         if self.button(Rect::new(x, y, half, bh), "Back to game (Esc)", false) {
             self.screen = Screen::Game;
         }
@@ -2511,7 +2499,7 @@ impl App {
             self.restart();
             self.screen = Screen::Game;
         }
-        if self.button(Rect::new(x + 2.0 * (half + 5.0 * s), y, half, bh), "Quit (Ctrl+Q)", false) {
+        if !plat::WEB && self.button(Rect::new(x + 2.0 * (half + 5.0 * s), y, half, bh), "Quit (Ctrl+Q)", false) {
             self.quit = true;
         }
     }
@@ -2826,6 +2814,9 @@ fn x_focus() -> Option<u64> {
     None
 }
 
+/// Wakes the sleeping event loop the given number of seconds from now. A newer call replaces the wait.
+type Waker = Box<dyn Fn(f64)>;
+
 /// Starts a thread that wakes the sleeping event loop a given number of seconds after each message.
 ///
 /// With `blocking_event_loop`, miniquad on X11 sleeps in XNextEvent until an X event comes in, and
@@ -2838,7 +2829,7 @@ fn x_focus() -> Option<u64> {
 ///
 /// None means there is no X11 with GLX, and the caller must ask for every frame itself.
 #[cfg(target_os = "linux")]
-fn spawn_waker() -> Option<mpsc::Sender<f64>> {
+fn spawn_waker() -> Option<Waker> {
     use macroquad::miniquad::native::{linux_x11::libx11::XEvent, module::Module};
     use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
     type Dpy = *mut c_void;
@@ -2888,14 +2879,16 @@ fn spawn_waker() -> Option<mpsc::Sender<f64>> {
                 };
             }
         });
-        Some(tx)
+        Some(Box::new(move |s| {
+            let _ = tx.send(s);
+        }))
     }
 }
 
 /// On Android another thread may ask for a frame. `plat::ask_frame` does not ask while the game
 /// is in the background: with no surface to draw on, the request would keep the render thread busy.
 #[cfg(target_os = "android")]
-fn spawn_waker() -> Option<mpsc::Sender<f64>> {
+fn spawn_waker() -> Option<Waker> {
     let (tx, rx) = mpsc::channel::<f64>();
     std::thread::spawn(move || {
         let mut wait = None;
@@ -2916,11 +2909,19 @@ fn spawn_waker() -> Option<mpsc::Sender<f64>> {
             };
         }
     });
-    Some(tx)
+    Some(Box::new(move |s| {
+        let _ = tx.send(s);
+    }))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn spawn_waker() -> Option<mpsc::Sender<f64>> {
+/// A web page has no thread to do the waiting: the browser's own timer asks for the frame.
+#[cfg(target_arch = "wasm32")]
+fn spawn_waker() -> Option<Waker> {
+    Some(Box::new(plat::wake_in))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_arch = "wasm32")))]
+fn spawn_waker() -> Option<Waker> {
     None
 }
 
@@ -2931,7 +2932,15 @@ fn spawn_waker() -> Option<mpsc::Sender<f64>> {
 /// for the refresh, and the snow keeps step with the screen. A faster screen gets 80 frames a second.
 /// Those fall unevenly on its refreshes, by 2 ms at most, in which the fastest flake moves a tenth of
 /// a pixel. A phone draws a frame as soon as it is asked, so there the gap is a sixtieth of a second.
-const SNOW_FRAME: f64 = if plat::ANDROID { 1.0 / 60.0 } else { 0.0125 };
+/// A browser draws a frame it is asked for at the next refresh, and its timer is too rough to aim
+/// between two of them. So a web page asks at once, and the snow moves on every refresh.
+const SNOW_FRAME: f64 = if plat::ANDROID {
+    1.0 / 60.0
+} else if plat::WEB {
+    0.0
+} else {
+    0.0125
+};
 
 /// The same for the dots on numbers that are ready to open their neighbours. They move slowly, so
 /// 30 frames a second show them well and the game sleeps twice as long.
@@ -2941,7 +2950,7 @@ const DOT_BEAT: f64 = 1.6;
 
 /// Sleep between frames when nothing moves. SWEEPER_NO_SLEEP=1 turns that off and redraws every frame.
 fn sleeps() -> bool {
-    (cfg!(target_os = "linux") || plat::ANDROID) && std::env::var_os("SWEEPER_NO_SLEEP").is_none()
+    (cfg!(target_os = "linux") || plat::ANDROID || plat::WEB) && std::env::var_os("SWEEPER_NO_SLEEP").is_none()
 }
 
 fn conf() -> macroquad::conf::Conf {
@@ -3147,8 +3156,9 @@ async fn main() {
                 break;
             }
         }
-        // An Android app does not quit itself: a loop that ends would leave a frozen screen.
-        if app.quit && !plat::ANDROID {
+        // An Android app does not quit itself, and nor does a web page: a loop that ends would
+        // leave a frozen screen.
+        if app.quit && !plat::ANDROID && !plat::WEB {
             app.save_game();
             break;
         }
@@ -3162,14 +3172,12 @@ async fn main() {
             Some(w) if wait > 0.0 && app.idle_frame().is_some() => {
                 let left = app.idle_frame().unwrap_or(0.0) - (get_time() - app.last_frame);
                 if left > 0.0005 {
-                    let _ = w.send(left.min(wait));
+                    w(left.min(wait));
                 } else {
                     plat::ask_frame();
                 }
             }
-            Some(w) if wait > 0.0 && settled => {
-                let _ = w.send(wait);
-            }
+            Some(w) if wait > 0.0 && settled => w(wait),
             _ => plat::ask_frame(),
         }
         settled = wait > 0.0 && !settled;
