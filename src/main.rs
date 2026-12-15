@@ -121,6 +121,10 @@ enum Hold {
 const MIN_TAP: f32 = 18.0;
 /// The cell size a tap on a small board zooms to, in dp.
 const TAP_ZOOM: f32 = 30.0;
+/// Width of the rail that a phone on its side has in place of bars, in dp.
+const RAIL_W: f32 = 86.0;
+/// The buttons of the bars.
+const BUTTONS: [&str; 6] = ["Menu", "New", "Hint", "Undo", "Fit", "Help"];
 
 struct Settings {
     dims: [usize; 4],
@@ -134,6 +138,8 @@ struct Settings {
     scale: f32,
     /// Seconds a finger must rest on a cell to open it.
     hold: f32,
+    /// A phone on its side has its rail at the left, not the right.
+    rail_left: bool,
     best: HashMap<String, f32>,
     /// Test runs must not touch the player's files.
     readonly: bool,
@@ -151,6 +157,7 @@ impl Settings {
             xmas: None,
             scale: 1.0,
             hold: 0.35,
+            rail_left: true,
             best: HashMap::new(),
             readonly: std::env::args().any(|a| ["--shot", "--preset", "--dims", "--bench", "--secs", "--touches", "--theme", "--away"].contains(&a.as_str())),
             first_run: false,
@@ -173,6 +180,7 @@ impl Settings {
                 "delta" => s.delta = v == "1",
                 "anim" => s.anim = v == "1",
                 "xmas" => s.xmas = Some(v == "1"),
+                "rail_left" => s.rail_left = v == "1",
                 "scale" => s.scale = v.parse::<f32>().ok().filter(|x| x.is_finite()).unwrap_or(1.0).clamp(0.5, 3.0),
                 "hold" => s.hold = v.parse::<f32>().ok().filter(|x| x.is_finite()).unwrap_or(0.35).clamp(0.15, 0.8),
                 _ => {
@@ -193,8 +201,8 @@ impl Settings {
         }
         let d = self.dims;
         let mut out = format!(
-            "dims={}x{}x{}x{}\nmines={}\nfair={}\ndelta={}\nanim={}\nscale={}\nhold={}\n",
-            d[0], d[1], d[2], d[3], self.mines, self.fair as u8, self.delta as u8, self.anim as u8, self.scale, self.hold
+            "dims={}x{}x{}x{}\nmines={}\nfair={}\ndelta={}\nanim={}\nscale={}\nhold={}\nrail_left={}\n",
+            d[0], d[1], d[2], d[3], self.mines, self.fair as u8, self.delta as u8, self.anim as u8, self.scale, self.hold, self.rail_left as u8
         );
         if let Some(on) = self.xmas {
             out += &format!("xmas={}\n", on as u8);
@@ -257,6 +265,8 @@ struct App {
     off: Vec2,
     auto_fit: bool,
     last_size: Vec2,
+    /// The middle of the room the board had last frame.
+    mid: Vec2,
     s: f32,
 
     focus: Option<usize>,
@@ -359,6 +369,7 @@ impl App {
             off: Vec2::ZERO,
             auto_fit: true,
             last_size: Vec2::ZERO,
+            mid: Vec2::ZERO,
             s: 1.0,
             focus: None,
             last_mouse: Vec2::ZERO,
@@ -789,7 +800,7 @@ impl App {
                     // Too small to see on a phone: zoom in on the hinted cell.
                     let at = self.cell_pos(i) + Vec2::splat(self.zoom / 2.0);
                     let anchor = (at - self.off) / self.zoom;
-                    let mid = vec2(screen_width() / 2.0, (self.top_h() + screen_height() - self.bot_h()) / 2.0);
+                    let mid = vec2((self.left() + self.right()) / 2.0, (self.top_h() + screen_height() - self.bot_h()) / 2.0);
                     self.glide = Some(Glide { at: mid, anchor, from: self.zoom, to: self.snap(TAP_ZOOM * self.s), t0: get_time() });
                     self.auto_fit = false;
                 }
@@ -806,15 +817,47 @@ impl App {
         self.touch && screen_height() > screen_width() && screen_width() - self.inset[0] - self.inset[2] < 600.0 * self.s
     }
 
+    /// A phone on its side: too low for a bar above the board and one below. A rail at one side
+    /// holds the counters and the buttons, and the board gets nearly the full height.
+    fn side(&self) -> bool {
+        let [il, it, ir, ib] = self.inset;
+        let (w, h) = (screen_width() - il - ir, screen_height() - it - ib);
+        self.touch && w > h && h < 480.0 * self.s && w >= 560.0 * self.s
+    }
+
+    /// The left edge of the room the board has: the rail, or what the system covers.
+    fn left(&self) -> f32 {
+        self.inset[0] + if self.side() && self.set.rail_left { RAIL_W * self.s } else { 0.0 }
+    }
+
+    /// The right edge of that room.
+    fn right(&self) -> f32 {
+        screen_width() - self.inset[2] - if self.side() && !self.set.rail_left { RAIL_W * self.s } else { 0.0 }
+    }
+
+    /// The span across the screen that the rail does not cover: all of it when there is no rail.
+    fn off_rail(&self) -> (f32, f32) {
+        match (self.side(), self.set.rail_left) {
+            (false, _) => (f32::MIN, f32::MAX),
+            (true, true) => (self.left(), f32::MAX),
+            (true, false) => (f32::MIN, self.right()),
+        }
+    }
+
     fn top_h(&self) -> f32 {
-        if self.touch {
+        if self.side() {
+            self.inset[1]
+        } else if self.touch {
             self.inset[1] + 52.0 * self.s
         } else {
             46.0 * self.s
         }
     }
     fn bot_h(&self) -> f32 {
-        if self.narrow() {
+        if self.side() {
+            // The system's bar at the bottom edge, or as much as a line of text needs.
+            self.inset[3].max(24.0 * self.s)
+        } else if self.narrow() {
             // Two lines of text over a row of buttons.
             self.inset[3] + 96.0 * self.s
         } else if self.touch {
@@ -846,11 +889,11 @@ impl App {
         let s = self.s;
         let (mut lm, tm, mut m) = (40.0 * s, 26.0 * s, 14.0 * s);
         if self.touch {
-            (lm, m) = (28.0 * s + self.inset[0], 8.0 * s);
+            (lm, m) = (28.0 * s + self.left(), 8.0 * s);
         }
         let (lights, drift) = self.decor_h();
         let (tm, m_low) = (tm + lights, m + drift);
-        let aw = screen_width() - lm - m - self.inset[2];
+        let aw = self.right() - lm - m;
         let ah = screen_height() - self.top_h() - self.bot_h() - tm - m_low;
         (lm, tm, aw, ah)
     }
@@ -903,7 +946,7 @@ impl App {
     fn clamp_view(&mut self) {
         let wd = self.world() * self.zoom;
         let keep = 60.0 * self.s;
-        self.off.x = self.off.x.min(screen_width() - self.inset[2] - keep).max(self.inset[0] + keep - wd.x);
+        self.off.x = self.off.x.min(self.right() - keep).max(self.left() + keep - wd.x);
         self.off.y = self.off.y.min(screen_height() - self.bot_h() - keep).max(self.top_h() + keep - wd.y);
     }
 
@@ -938,7 +981,7 @@ impl App {
         }
         let p = self.cell_pos(i);
         let m = self.zoom * 0.5;
-        let (l, r) = (m, screen_width() - m - self.zoom);
+        let (l, r) = (self.left() + m, self.right() - m - self.zoom);
         let (t, b) = (self.top_h() + m, screen_height() - self.bot_h() - m - self.zoom);
         let mut d = Vec2::ZERO;
         if p.x < l {
@@ -1118,8 +1161,8 @@ impl App {
         let now = get_time();
         let s = self.s;
         let game = self.screen == Screen::Game;
-        let (top, bot) = (self.top_h(), screen_height() - self.bot_h());
-        let on_board = |p: Vec2| game && p.y > top && p.y < bot;
+        let (top, bot, (x0, x1)) = (self.top_h(), screen_height() - self.bot_h(), self.off_rail());
+        let on_board = |p: Vec2| game && p.y > top && p.y < bot && p.x > x0 && p.x < x1;
         if down.len() >= 2 {
             let ((ia, a), (ib, b)) = (down[0], down[1]);
             let (mid, dist) = ((a + b) / 2.0, (a - b).length().max(1.0));
@@ -1344,7 +1387,8 @@ impl App {
 
         // Mouse on the board.
         let m = Vec2::from(mouse_position());
-        let on_board = m.y > self.top_h() && m.y < screen_height() - self.bot_h();
+        let (x0, x1) = self.off_rail();
+        let on_board = m.y > self.top_h() && m.y < screen_height() - self.bot_h() && m.x > x0 && m.x < x1;
         let wheel = mouse_wheel().1;
         if wheel != 0.0 && on_board {
             self.zoom_at(m, if wheel > 0.0 { 1.2 } else { 1.0 / 1.2 });
@@ -1775,7 +1819,7 @@ impl App {
                 }
                 let t = format!("{}{}", down.0, w + 1);
                 let tw = self.tw(&t, label);
-                let lx = (self.off.x - tw - 10.0 * s).max(4.0 * s + self.inset[0]);
+                let lx = (self.off.x - tw - 10.0 * s).max(4.0 * s + self.left());
                 if lx > self.off.x - tw - 10.0 * s {
                     draw_rectangle(lx - 3.0 * s, cy - label * 0.75, tw + 6.0 * s, label * 1.5, alpha(pal().bg, 0.85));
                 }
@@ -1857,7 +1901,199 @@ impl App {
         self.ctext("Resumes when this window has focus", cx, cy + 32.0 * s, 14.0 * s, pal().dim);
     }
 
+    /// What a button of the bars does. `k` counts along `BUTTONS`.
+    fn button_act(&mut self, k: usize) {
+        match k {
+            0 => self.screen = Screen::Menu,
+            1 => self.ask_new(),
+            2 => self.hint(),
+            3 => self.undo(),
+            4 => self.fit(),
+            _ => self.screen = Screen::Help,
+        }
+    }
+
+    /// How the game stands, longest form first, and the colour to say it in.
+    fn status_forms(&self) -> (Vec<String>, Color) {
+        let (b, touch) = (&self.board, self.touch);
+        let d = b.grid.dims;
+        let fair = match self.fair {
+            Some(true) => "  -  no guess needed",
+            Some(false) => "  -  may need a guess",
+            None => "",
+        };
+        let left = b.grid.n - b.mines.min(b.grid.n) - b.revealed;
+        let size = format!("{}x{}x{}x{}, {} mines", d[0], d[1], d[2], d[3], b.mines);
+        let t = fmt_time(self.elapsed);
+        if self.gen.is_some() {
+            return (vec!["Generating board...".to_string(), "Generating...".to_string()], pal().gold);
+        }
+        match b.status {
+            Status::Won => {
+                let note = if self.new_best {
+                    ", new best time"
+                } else if self.assisted {
+                    "  (no best time: hint, undo or restart used)"
+                } else {
+                    ""
+                };
+                let mut v = vec![format!("Solved in {t}{note}"), format!("Solved in {t}")];
+                if !touch {
+                    v.insert(0, format!("Solved in {t}{note}  -  N: new game"));
+                }
+                (v, pal().green)
+            }
+            Status::Lost if touch => (
+                vec!["Game over.  Undo takes back the last move".to_string(), "Game over".to_string()],
+                pal().red,
+            ),
+            Status::Lost => (
+                vec!["Game over.  U: undo   N: new game".to_string(), "Game over.  U: undo".to_string(), "Game over".to_string()],
+                pal().red,
+            ),
+            Status::Playing if self.paused => (vec!["Paused".to_string()], pal().gold),
+            Status::Playing => (
+                vec![format!("{size}  -  {left} cells to open{fair}"), format!("{left} cells to open{fair}"), format!("{left} to open")],
+                pal().dim,
+            ),
+            Status::Ready => {
+                let verb = if touch { "tap" } else { "click" };
+                (vec![format!("{size}  -  {verb} any cell to start"), size.clone()], pal().dim)
+            }
+        }
+    }
+
+    /// The line under the board: a message, else `first` if there is one, else facts about the cell in focus.
+    fn info(&self, first: Option<(String, Color)>) -> Option<(String, Color)> {
+        let b = &self.board;
+        if get_time() < self.msg_until {
+            return Some((self.msg.clone(), pal().gold));
+        }
+        if first.is_some() {
+            return first;
+        }
+        // Facts about a cell are part of the board, which a paused game hides.
+        self.focus.filter(|_| !self.paused).map(|f| {
+            let c = b.grid.coords(f);
+            let mut t = format!("x{} y{} z{} w{}", c[0] + 1, c[1] + 1, c[2] + 1, c[3] + 1);
+            let num = |c: usize| b.state[c] == REVEALED && b.count[c] > 0;
+            let need = |c: usize| b.count[c] as i32 - b.flag_adj[c] as i32;
+            // With two pins the bar sets them against each other, else the pin against the cursor.
+            let (o, name) = self.pin2.map_or((f, "this"), |q| (q, "second"));
+            match self.pin.filter(|&p| p != o && num(p) && num(o)) {
+                // Two numbers side by side: how their hidden cells split.
+                Some(p) => {
+                    let hid = |j: &&u32| b.state[**j as usize] == HIDDEN;
+                    let shared = b.grid.nbrs(o).iter().filter(hid).filter(|&&j| self.pin_hl[j as usize] == 1).count();
+                    // A phone on its side has one short line for this, so the place of the cell gives way.
+                    let lead = if self.side() { t.clear(); "" } else { "   " };
+                    let what = if self.side() { "Hidden" } else { "Hidden neighbours" };
+                    t += &format!(
+                        "{lead}pinned needs {}, {name} needs {}.  {what}: {} pinned only, {} shared, {} {name} only",
+                        need(p),
+                        need(o),
+                        b.hid_adj[p] as usize - shared,
+                        shared,
+                        b.hid_adj[o] as usize - shared
+                    );
+                }
+                None if num(f) => {
+                    t += &format!(
+                        "   {} adjacent mine{}: {} flagged, {} hidden cells",
+                        b.count[f],
+                        if b.count[f] == 1 { "" } else { "s" },
+                        b.flag_adj[f],
+                        b.hid_adj[f]
+                    );
+                }
+                None => {}
+            }
+            (t, pal().text)
+        })
+    }
+
+    /// A phone on its side: the counters and the buttons in one column at the side, and one line
+    /// of text under the board.
+    fn draw_rail(&mut self) {
+        let s = self.s;
+        let (sw, sh, bh) = (screen_width(), screen_height(), self.bot_h());
+        let [il, it, ir, ib] = self.inset;
+        // The rail runs to the edge of the screen, under what the system covers there.
+        let (rail, rest) = if self.set.rail_left { ((0.0, self.left()), (self.left(), sw)) } else { ((self.right(), sw), (0.0, self.right())) };
+        let x0 = if self.set.rail_left { il } else { rail.0 };
+        // The system draws its own bars over the top and bottom edges.
+        draw_rectangle(rest.0, 0.0, rest.1 - rest.0, it, pal().bar);
+        draw_rectangle(rest.0, sh - bh, rest.1 - rest.0, bh, pal().bar);
+        if theme::xmas() {
+            self.decor.lights(rest.0, rest.1, it, s, get_time() + self.clock, pal().bar);
+            self.decor.drift(rest.0, rest.1, sh - bh + 0.5, s);
+        }
+        draw_rectangle(rail.0, 0.0, rail.1 - rail.0, sh, pal().bar);
+        let (x, w) = (x0 + 8.0 * s, (RAIL_W - 16.0) * s);
+        let (lost, won) = (self.board.status == Status::Lost, self.board.status == Status::Won);
+
+        // Counters at the top: mines left to flag, then the time under it.
+        let (big, ic) = (20.0 * s, 24.0 * s);
+        let left = format!("{}", self.board.mines as i64 - self.board.flags as i64);
+        let lx = x + (w - ic - self.tw(&left, big)) / 2.0;
+        let mid = it + 20.0 * s;
+        self.draw_flag(lx - 2.0 * s, mid - ic / 2.0, ic, pal().red);
+        self.text(&left, lx + ic, mid + big * 0.36, big, pal().text);
+        // A long game has a wide time, so its digits shrink to fit.
+        let time = fmt_time(self.elapsed);
+        let size = big.min(big * w / self.tw(&time, big));
+        self.ctext(&time, x + w / 2.0, it + 46.0 * s, size, pal().text);
+
+        // Buttons below, the ones used most at the bottom, under the thumb.
+        let game = self.screen == Screen::Game;
+        let (top, low, gap) = (it + 64.0 * s, sh - ib - 8.0 * s, 5.0 * s);
+        let high = ((low - top - 5.0 * gap) / 6.0).min(42.0 * s);
+        let mut clicked = None;
+        for (j, k) in [0, 5, 1, 4, 2, 3].into_iter().enumerate() {
+            let r = Rect::new(x, low - (6 - j) as f32 * (high + gap) + gap, w, high);
+            let on = (k == 1 && (lost || won)) || (k == 3 && lost);
+            if self.tint_button(r, BUTTONS[k], pal().tints[k], on) && game {
+                clicked = Some(k);
+            }
+        }
+        if let Some(k) = clicked {
+            self.button_act(k);
+        }
+
+        // One line under the board: a message, how a game ended, or facts about a cell.
+        let (forms, col) = self.status_forms();
+        let first = (self.gen.is_some() || self.board.over()).then(|| (forms[0].clone(), col));
+        let Some((t, c)) = self.info(first) else { return };
+        let small = 13.0 * s;
+        let (a, b) = (rest.0 + 12.0 * s, rest.1 - 12.0 * s);
+        // The system draws a pill for gestures in its bottom bar, in the middle of the screen less
+        // the camera's side. The text steps over it.
+        let (centre, half) = ((sw + il - ir) / 2.0, 62.0 * self.density);
+        let pill = (ib > 0.0).then(|| (centre - half, centre + half));
+        let (mut at, mut end, mut line) = (a, pill.map_or(b, |p| p.0), String::new());
+        let mut runs = vec![];
+        for word in t.split(' ') {
+            let longer = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            if line.is_empty() || at + self.tw(&longer, small) <= end {
+                line = longer;
+            } else if end < b {
+                runs.push((at, std::mem::replace(&mut line, word.to_string())));
+                (at, end) = (pill.map_or(b, |p| p.1), b);
+            } else {
+                line += "...";
+                break;
+            }
+        }
+        runs.push((at, line));
+        for (at, run) in runs {
+            self.text(&run, at, sh - bh / 2.0 + small * 0.36, small, c);
+        }
+    }
+
     fn draw_bars(&mut self) {
+        if self.side() {
+            return self.draw_rail();
+        }
         let s = self.s;
         let (sw, sh, th, bh) = (screen_width(), screen_height(), self.top_h(), self.bot_h());
         let [il, it, ir, ib] = if self.touch { self.inset } else { [0.0; 4] };
@@ -1873,7 +2109,6 @@ impl App {
         let (lost, won) = (self.board.status == Status::Lost, self.board.status == Status::Won);
 
         // Buttons. A narrow phone keeps the ones used most at the bottom, under the thumb.
-        const NAMES: [&str; 6] = ["Menu", "New", "Hint", "Undo", "Fit", "Help"];
         let game = self.screen == Screen::Game;
         let row = th - it;
         let (pad, gap) = (if touch { 4.0 * s } else { 7.0 * s }, 6.0 * s);
@@ -1883,8 +2118,8 @@ impl App {
         let on = |k: usize| touch && ((k == 1 && (lost || won)) || (k == 3 && lost));
         let top: &[usize] = if narrow { &[0, 5] } else { &[0, 1, 2, 3, 4, 5] };
         for &k in top {
-            let w = self.tw(NAMES[k], 15.0 * s) + if touch { 28.0 } else { 22.0 } * s;
-            if self.tint_button(Rect::new(x, it + pad, w, row - 2.0 * pad), NAMES[k], pal().tints[k], on(k)) && game {
+            let w = self.tw(BUTTONS[k], 15.0 * s) + if touch { 28.0 } else { 22.0 } * s;
+            if self.tint_button(Rect::new(x, it + pad, w, row - 2.0 * pad), BUTTONS[k], pal().tints[k], on(k)) && game {
                 clicked = Some(k);
             }
             x += w + gap;
@@ -1893,19 +2128,13 @@ impl App {
             let w = (sw - il - ir - 16.0 * s - 3.0 * gap) / 4.0;
             for (j, k) in [3, 2, 4, 1].into_iter().enumerate() {
                 let r = Rect::new(il + 8.0 * s + j as f32 * (w + gap), sh - ib - 52.0 * s, w, 46.0 * s);
-                if self.tint_button(r, NAMES[k], pal().tints[k], on(k)) && game {
+                if self.tint_button(r, BUTTONS[k], pal().tints[k], on(k)) && game {
                     clicked = Some(k);
                 }
             }
         }
-        match clicked {
-            Some(0) => self.screen = Screen::Menu,
-            Some(1) => self.ask_new(),
-            Some(2) => self.hint(),
-            Some(3) => self.undo(),
-            Some(4) => self.fit(),
-            Some(5) => self.screen = Screen::Help,
-            _ => {}
+        if let Some(k) = clicked {
+            self.button_act(k);
         }
 
         // Counters on the right.
@@ -1921,54 +2150,10 @@ impl App {
         let ic = 26.0 * s;
         self.draw_flag(lx - ic - 2.0 * s, mid - ic / 2.0, ic, pal().red);
 
-        // Status in the middle.
+        // Status in the middle. Longest first; the first one that fits is shown.
         let d = b.grid.dims;
-        let fair = match self.fair {
-            Some(true) => "  -  no guess needed",
-            Some(false) => "  -  may need a guess",
-            None => "",
-        };
-        let left = b.grid.n - b.mines.min(b.grid.n) - b.revealed;
         let size = format!("{}x{}x{}x{}, {} mines", d[0], d[1], d[2], d[3], b.mines);
-        let t = fmt_time(self.elapsed);
-        // Longest first; the first one that fits is shown.
-        let (forms, col) = if self.gen.is_some() {
-            (vec!["Generating board...".to_string(), "Generating...".to_string()], pal().gold)
-        } else {
-            match b.status {
-                Status::Won => {
-                    let note = if self.new_best {
-                        ", new best time"
-                    } else if self.assisted {
-                        "  (no best time: hint, undo or restart used)"
-                    } else {
-                        ""
-                    };
-                    let mut v = vec![format!("Solved in {t}{note}"), format!("Solved in {t}")];
-                    if !touch {
-                        v.insert(0, format!("Solved in {t}{note}  -  N: new game"));
-                    }
-                    (v, pal().green)
-                }
-                Status::Lost if touch => (
-                    vec!["Game over.  Undo takes back the last move".to_string(), "Game over".to_string()],
-                    pal().red,
-                ),
-                Status::Lost => (
-                    vec!["Game over.  U: undo   N: new game".to_string(), "Game over.  U: undo".to_string(), "Game over".to_string()],
-                    pal().red,
-                ),
-                Status::Playing if self.paused => (vec!["Paused".to_string()], pal().gold),
-                Status::Playing => (
-                    vec![format!("{size}  -  {left} cells to open{fair}"), format!("{left} cells to open{fair}"), format!("{left} to open")],
-                    pal().dim,
-                ),
-                Status::Ready => {
-                    let verb = if touch { "tap" } else { "click" };
-                    (vec![format!("{size}  -  {verb} any cell to start"), size.clone()], pal().dim)
-                }
-            }
-        };
+        let (forms, col) = self.status_forms();
         let room = lx - ic - x - if narrow { 8.0 } else { 20.0 } * s;
         if let Some(status) = forms.iter().find(|f| self.tw(f, 15.0 * s) < room) {
             self.ctext(status, x + room / 2.0 + if narrow { 0.0 } else { 4.0 * s }, mid, 15.0 * s, col);
@@ -1976,48 +2161,8 @@ impl App {
 
         // Bottom line: a message, or facts about the cell in focus.
         let small = 13.0 * s;
-        let info = if get_time() < self.msg_until {
-            Some((self.msg.clone(), pal().gold))
-        } else if narrow && (self.gen.is_some() || b.over()) {
-            // The top bar of a narrow phone has no room for the full line.
-            Some((forms[0].clone(), col))
-        } else {
-            // Facts about a cell are part of the board, which a paused game hides.
-            self.focus.filter(|_| !self.paused).map(|f| {
-                let c = b.grid.coords(f);
-                let mut t = format!("x{} y{} z{} w{}", c[0] + 1, c[1] + 1, c[2] + 1, c[3] + 1);
-                let num = |c: usize| b.state[c] == REVEALED && b.count[c] > 0;
-                let need = |c: usize| b.count[c] as i32 - b.flag_adj[c] as i32;
-                // With two pins the bar sets them against each other, else the pin against the cursor.
-                let (o, name) = self.pin2.map_or((f, "this"), |q| (q, "second"));
-                match self.pin.filter(|&p| p != o && num(p) && num(o)) {
-                    // Two numbers side by side: how their hidden cells split.
-                    Some(p) => {
-                        let hid = |j: &&u32| b.state[**j as usize] == HIDDEN;
-                        let shared = b.grid.nbrs(o).iter().filter(hid).filter(|&&j| self.pin_hl[j as usize] == 1).count();
-                        t += &format!(
-                            "   pinned needs {}, {name} needs {}.  Hidden neighbours: {} pinned only, {} shared, {} {name} only",
-                            need(p),
-                            need(o),
-                            b.hid_adj[p] as usize - shared,
-                            shared,
-                            b.hid_adj[o] as usize - shared
-                        );
-                    }
-                    None if num(f) => {
-                        t += &format!(
-                            "   {} adjacent mine{}: {} flagged, {} hidden cells",
-                            b.count[f],
-                            if b.count[f] == 1 { "" } else { "s" },
-                            b.flag_adj[f],
-                            b.hid_adj[f]
-                        );
-                    }
-                    None => {}
-                }
-                (t, pal().text)
-            })
-        };
+        // The top bar of a narrow phone has no room for the full line.
+        let info = self.info((narrow && (self.gen.is_some() || b.over())).then(|| (forms[0].clone(), col)));
         if narrow {
             // Two lines over the buttons, centred.
             let (text, c) = info.unwrap_or_else(|| {
@@ -2059,6 +2204,12 @@ impl App {
         }
     }
 
+    /// Width of a sheet. A phone on its side has little height, so there the sheet spreads out.
+    fn sheet_w(&self) -> f32 {
+        let s = self.s;
+        (screen_width() - self.inset[0] - self.inset[2] - 12.0 * s).min(if self.side() { 860.0 } else { 560.0 } * s)
+    }
+
     /// A panel for fingers. It fills a narrow screen and scrolls when its content is too tall.
     /// Returns its box and the y at which the content starts.
     fn sheet(&mut self, content_h: f32) -> (Rect, f32) {
@@ -2069,7 +2220,7 @@ impl App {
         draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.0, 0.0, 0.0, dark));
         let head = 54.0 * s;
         let (aw, ah) = (sw - il - ir, sh - it - ib);
-        let w = (aw - 12.0 * s).min(560.0 * s);
+        let w = self.sheet_w();
         let h = (content_h + head).min(ah - 12.0 * s);
         let r = Rect::new((il + (aw - w) / 2.0).round(), (it + (ah - h) / 2.0).round(), w.round(), h.round());
         self.scroll_max = (content_h + head - r.h).max(0.0);
@@ -2111,34 +2262,39 @@ impl App {
         let (bh, gap, ph) = (44.0 * s, 8.0 * s, 54.0 * s);
         let wide = screen_width() - self.inset[0] - self.inset[2] >= 500.0 * s;
         let cols = if wide { 4 } else { 2 };
-        let rows = (PRESETS.len() as f32 / 2.0).ceil();
+        // On its side a phone shows few rows, so each row holds twice as much.
+        let land = self.side();
+        let per = if land { 4 } else { 2 };
+        let rows = (PRESETS.len() as f32 / per as f32).ceil();
         let opts = [
             ("No-guess boards", self.set.fair),
             ("Numbers show mines left to flag", self.set.delta),
             ("Animations", self.set.anim),
             ("Christmas theme", theme::xmas()),
+            ("Landscape buttons on the left", self.set.rail_left),
         ];
-        // Each of the last two options fits in half the width: a box, a gap and its name.
-        let room = (screen_width() - self.inset[0] - self.inset[2] - 12.0 * s).min(560.0 * s) - 28.0 * s - gap;
-        let pair = opts[2..].iter().all(|o| bh + 14.0 * s + self.tw(o.0, 15.0 * s) <= room / 2.0);
+        // Two options share a line where each fits in half the width: a box, a gap and its name.
+        let room = self.sheet_w() - 28.0 * s - gap;
+        let fits = |o: &[(&str, bool)]| o.iter().all(|o| bh + 14.0 * s + self.tw(o.0, 15.0 * s) <= room / 2.0);
+        let pair = [land && fits(&opts[..2]), fits(&opts[2..4]), false];
+        let option_lines = opts.len() - pair.iter().filter(|p| **p).count();
         let content = rows * (ph + gap)
             + 30.0 * s
             + (4 / cols) as f32 * (bh + gap)
-            + 2.0 * (bh + gap)
+            + if land { 1.0 } else { 2.0 } * (bh + gap)
             + 8.0 * s
-            + if pair { 5.0 } else { 6.0 } * (bh + 6.0 * s)
-            + 8.0 * s
-            + bh
+            + (option_lines + if land { 1 } else { 2 }) as f32 * (bh + 6.0 * s)
+            + if land { 0.0 } else { 8.0 * s + bh }
             + 14.0 * s;
         let (r, mut y) = self.sheet(content);
         let (x, w) = (r.x + 14.0 * s, r.w - 28.0 * s);
         let (f, small) = (15.0 * s, 12.0 * s);
         let mid = |y: f32| y + bh / 2.0 + f * 0.36;
 
-        // Boards, two to a row.
-        let pw = (w - gap) / 2.0;
+        // Boards, two to a row, or four on a phone on its side.
+        let pw = (w - gap * (per - 1) as f32) / per as f32;
         for (k, p) in PRESETS.iter().enumerate() {
-            let rr = Rect::new(x + (k % 2) as f32 * (pw + gap), y + (k / 2) as f32 * (ph + gap), pw, ph);
+            let rr = Rect::new(x + (k % per) as f32 * (pw + gap), y + (k / per) as f32 * (ph + gap), pw, ph);
             let cur = (p.dims, p.mines) == (self.set.dims, self.set.mines);
             let go = self.button(rr, "", cur);
             let d = p.dims;
@@ -2183,11 +2339,14 @@ impl App {
         self.text("mines", x, mid(y), f, pal().dim);
         let mut m = mines as i64;
         let big = 54.0 * s;
+        // On its side the mines take the left half of a line, and the Play button the right half.
+        let half = (w - gap) / 2.0;
+        let mw = if land { half } else { w };
         let spots = [
             ("-10", -10i64, x + 50.0 * s, big),
             ("-", -1, x + 50.0 * s + big + 4.0 * s, bh),
-            ("+", 1, x + w - big - 4.0 * s - bh, bh),
-            ("+10", 10, x + w - big, big),
+            ("+", 1, x + mw - big - 4.0 * s - bh, bh),
+            ("+10", 10, x + mw - big, big),
         ];
         for (l, d, bx, bw) in spots {
             if self.button(Rect::new(bx, y, bw, bh), l, false) {
@@ -2197,9 +2356,14 @@ impl App {
         self.ctext(&mines.to_string(), (spots[1].2 + bh + spots[2].2) / 2.0, y + bh / 2.0, f, pal().text);
         mines = clamp_mines(dims, m.max(1) as usize);
         self.custom = (dims, mines);
-        y += bh + gap;
+        let px = if land {
+            x + half + gap
+        } else {
+            y += bh + gap;
+            x
+        };
         let n: usize = dims.iter().product();
-        self.text(&format!("{} cells, {:.1}% mines", n, mines as f32 * 100.0 / n as f32), x, mid(y), 13.0 * s, pal().dim);
+        self.text(&format!("{} cells, {:.1}% mines", n, mines as f32 * 100.0 / n as f32), px, mid(y), 13.0 * s, pal().dim);
         if self.button(Rect::new(x + w - 130.0 * s, y, 130.0 * s, bh), "Play", false) {
             self.clip = None;
             self.new_game(dims, mines);
@@ -2209,10 +2373,10 @@ impl App {
 
         // Options. A tap anywhere on a line flips it.
         for (k, (l, on)) in opts.iter().enumerate() {
-            // The last two share a line where there is room.
-            let (ox, ow) = match (pair, k) {
-                (true, 2) => (x, (w - gap) / 2.0),
-                (true, 3) => (x + (w + gap) / 2.0, (w - gap) / 2.0),
+            // Two share a line where there is room.
+            let (ox, ow) = match (pair[k / 2], k % 2) {
+                (true, 0) => (x, half),
+                (true, _) => (x + half + gap, half),
                 _ => (x, w),
             };
             self.button(Rect::new(ox, y, bh, bh), if *on { "x" } else { "" }, *on);
@@ -2222,11 +2386,12 @@ impl App {
                     0 => self.set.fair = !on,
                     1 => self.set.delta = !on,
                     2 => self.set.anim = !on,
-                    _ => self.set_xmas(!on),
+                    3 => self.set_xmas(!on),
+                    _ => self.set.rail_left = !on,
                 }
                 self.set.save();
             }
-            if !(pair && k == 2) {
+            if !(pair[k / 2] && k % 2 == 0) {
                 y += bh + 6.0 * s;
             }
         }
@@ -2236,8 +2401,11 @@ impl App {
             (format!("{:.2} s", hold), "Hold delay"),
             (format!("{:.0}%", scale * 100.0), "Text size"),
         ];
+        // On its side the two stand on one line, with the restart button after them.
+        let lw = 2.0 * bh + 78.0 * s + self.tw("Hold delay", f).max(self.tw("Text size", f)) + 24.0 * s;
         for (k, (val, name)) in lines.iter().enumerate() {
             let mut step = 0.0;
+            let x = if land { x + k as f32 * lw } else { x };
             if self.button(Rect::new(x, y, bh, bh), "-", false) {
                 step = -1.0;
             }
@@ -2254,12 +2422,21 @@ impl App {
                 }
                 self.set.save();
             }
-            y += bh + 6.0 * s;
+            if !land || k == 1 {
+                y += bh + 6.0 * s;
+            }
         }
-        y += 8.0 * s;
-        let half = (w - gap) / 2.0;
-        let back = self.button(Rect::new(x, y, half, bh), "Back to game", false);
-        let replay = self.button(Rect::new(x + half + gap, y, half, bh), "Restart this board", false);
+        // The X of the sheet goes back to the game, so a phone on its side needs no button for that.
+        let (back, replay) = if land {
+            let rw = (w - 2.0 * lw).min(220.0 * s);
+            (false, self.button(Rect::new(x + w - rw, y - bh - 6.0 * s, rw, bh), "Restart this board", false))
+        } else {
+            y += 8.0 * s;
+            (
+                self.button(Rect::new(x, y, half, bh), "Back to game", false),
+                self.button(Rect::new(x + half + gap, y, half, bh), "Restart this board", false),
+            )
+        };
         if self.sheet_end(r, "Boards and settings") || back {
             self.screen = Screen::Game;
         } else if replay {
@@ -2297,14 +2474,39 @@ impl App {
         ];
         let f = 15.0 * s;
         let (lh, para) = (21.0 * s, 9.0 * s);
-        let panel_w = (screen_width() - self.inset[0] - self.inset[2] - 12.0 * s).min(560.0 * s);
-        let w = panel_w - 32.0 * s;
+        let w = self.sheet_w() - 32.0 * s;
         let two = w >= 440.0 * s;
         let key_w = 180.0 * s;
+        // A phone on its side lists the moves in two columns.
+        let land = self.side();
+        let col_w = (w - 28.0 * s) / 2.0;
         // Text, colour, indent, space above.
         let mut lines: Vec<(String, Color, f32, f32)> = vec![];
         for (k, p) in INTRO.iter().chain(END.iter()).enumerate() {
-            if k == INTRO.len() {
+            if k == INTRO.len() && land {
+                let cell = |(key, what): (&str, &str)| (key.to_string(), self.wrap(what, f, col_w - key_w));
+                let half = MOVES.len().div_ceil(2);
+                // Space owed to the taller neighbour of the last pair.
+                let mut owed = 0.0;
+                for j in 0..half {
+                    let (a, b) = (cell(MOVES[j]), MOVES.get(j + half).map(|m| cell(*m)));
+                    let b_len = b.as_ref().map_or(0, |b| b.1.len());
+                    for (n, (key, what)) in [Some(a.clone()), b].into_iter().flatten().enumerate() {
+                        let x = n as f32 * (col_w + 28.0 * s);
+                        // The second column starts again at the top of the first.
+                        let up = if n == 0 { para + owed } else { -(a.1.len() as f32) * lh };
+                        lines.push((key, pal().gold, x, up));
+                        for (i, l) in what.into_iter().enumerate() {
+                            lines.push((l, pal().text, x + key_w, if i == 0 { -lh } else { 0.0 }));
+                        }
+                    }
+                    owed = if b_len == 0 { 0.0 } else { a.1.len().saturating_sub(b_len) as f32 * lh };
+                }
+                // The last row of the second column may be the shorter one.
+                if owed > 0.0 {
+                    lines.push((String::new(), pal().text, 0.0, owed - lh));
+                }
+            } else if k == INTRO.len() {
                 for (key, what) in MOVES {
                     if two {
                         for (j, l) in self.wrap(what, f, w - key_w).into_iter().enumerate() {
@@ -2584,6 +2786,13 @@ impl App {
                 self.clamp_view();
             }
         }
+        // A phone that turns keeps the cell in the middle of the view there.
+        let (lm, tm, aw, ah) = self.area();
+        let mid = vec2(lm + aw / 2.0, self.top_h() + tm + ah / 2.0);
+        if self.touch && !self.auto_fit && self.mid != Vec2::ZERO {
+            self.off += (mid - self.mid).round();
+        }
+        self.mid = mid;
         self.pick_flip();
         if self.auto_fit {
             self.fit();
@@ -3028,7 +3237,7 @@ async fn main() {
     let font = load_ttf_font_from_bytes(include_bytes!("../assets/font.ttf")).expect("font");
     let mut app = App::new(font);
 
-    // Test hooks: --preset N, --dims AxBxCxD, --mines N, --autoplay STEPS, --open PCT, --zoom Z, --size WxH,
+    // Test hooks: --rail left|right, --preset N, --dims AxBxCxD, --mines N, --autoplay STEPS, --open PCT, --zoom Z, --size WxH,
     // --bench zoom|drag, --cap HZ, --secs S, --screen menu|help, --shot FILE, --idle (sleep as in normal play).
     let args: Vec<String> = std::env::args().collect();
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
@@ -3054,6 +3263,9 @@ async fn main() {
         app.set_xmas(t == "xmas");
     }
     app.clock = num("--clock").unwrap_or(0.0);
+    if let Some(r) = arg("--rail") {
+        app.set.rail_left = r != "right";
+    }
     // --away shows the game as it is with the keyboard focus elsewhere.
     app.force_away = args.iter().any(|a| a == "--away");
     // Phone tests: --touch, --density D, --insets L,T,R,B, and --touches "T d|u ID X Y; ..." for fingers
