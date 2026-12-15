@@ -627,6 +627,35 @@ mod tests {
     }
 
     #[test]
+    fn safe_beyond() {
+        // Cells 0 1 2 above 3 4 5. With 3 and 4 open, 3 touches 0 1 and 4 touches 0 1 2 5.
+        let g = Arc::new(Grid::new([3, 2, 1, 1]));
+        let mut b = Board::new(g.clone(), 1);
+        b.place(vec![true, false, false, false, false, false]);
+        let mut out = vec![];
+        b.reveal(3, &mut out);
+        b.reveal(4, &mut out);
+        assert_eq!((b.count[3], b.count[4], b.revealed), (1, 1, 2));
+        assert_eq!(b.safe_beyond(3, 4), [2, 5]);
+        assert!(b.safe_beyond(4, 3).is_empty());
+        assert!(b.safe_beyond(3, 0).is_empty());
+        assert!(b.open_all(&[2, 5], &mut out));
+        assert_eq!(b.status, Status::Won);
+        // Numbers that need different counts prove nothing.
+        let mut b = Board::new(g.clone(), 2);
+        b.place(vec![true, false, true, false, false, false]);
+        b.reveal(3, &mut out);
+        b.reveal(4, &mut out);
+        assert_eq!((b.count[3], b.count[4]), (1, 2));
+        assert!(b.safe_beyond(3, 4).is_empty());
+        // A wrong flag evens the counts, and the cell they then clear is a mine.
+        b.toggle_flag(5);
+        assert_eq!(b.safe_beyond(3, 4), [2]);
+        assert!(b.open_all(&[2], &mut out));
+        assert_eq!((b.status, b.exploded), (Status::Lost, Some(2)));
+    }
+
+    #[test]
     fn flag_chord() {
         let g = Arc::new(Grid::new([3, 1, 1, 1]));
         let mut b = Board::new(g.clone(), 1);

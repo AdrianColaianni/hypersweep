@@ -1277,7 +1277,7 @@ impl App {
                 if kind == Hold::Open {
                     self.act_reveal(c);
                 } else {
-                    self.toggle_pin(c);
+                    self.act_pin(c);
                     self.focus = Some(c);
                 }
                 plat::haptic();
@@ -1394,7 +1394,7 @@ impl App {
                 self.act_flag(f);
             }
             if is_key_pressed(KeyCode::P) {
-                self.toggle_pin(f);
+                self.act_pin(f);
             }
         }
 
@@ -1443,7 +1443,7 @@ impl App {
                 if let (false, Some(c)) = (p.drag, p.cell.filter(|&c| on_board && self.cell_at(m) == Some(c))) {
                     match p.button {
                         MouseButton::Left => self.act_reveal(c),
-                        _ => self.toggle_pin(c),
+                        _ => self.act_pin(c),
                     }
                 }
             } else if !is_mouse_button_down(p.button) {
@@ -1571,7 +1571,33 @@ impl App {
         draw_circle(cx - z * 0.08, cy - z * 0.08, z * 0.06, pal().glint);
     }
 
-    /// Middle click or P. The first pins a cell, the second pins another to set against it.
+    /// Middle click, P or a held number. A second pin opens the cells the pair proves safe:
+    /// see `Board::safe_beyond`. Either number may come first. Any other pair stays pinned.
+    fn act_pin(&mut self, c: usize) {
+        let b = &self.board;
+        let safe = match (self.pin, self.pin2) {
+            (Some(p), None) if p != c && !b.over() => {
+                let s = b.safe_beyond(p, c);
+                if s.is_empty() { b.safe_beyond(c, p) } else { s }
+            }
+            _ => vec![],
+        };
+        if safe.is_empty() {
+            return self.toggle_pin(c);
+        }
+        self.push_undo();
+        self.board.cascade = self.set.cascade;
+        let mut out = vec![];
+        self.board.open_all(&safe, &mut out);
+        self.pin = None;
+        // The cells were safe by the numbers, so a mine among them means a flag lied.
+        if self.board.exploded.is_some() {
+            self.say("A wrong flag set off a mine.");
+        }
+        self.after_move(&out);
+    }
+
+    /// The first pins a cell, the second pins another to set against it.
     /// A click on the first pin clears both; a click on the second clears that one.
     /// With both set, a click on a third cell makes it the first pin.
     fn toggle_pin(&mut self, c: usize) {
@@ -2473,7 +2499,7 @@ impl App {
             ("Tap a number with a dot", "open its unflagged neighbours"),
             ("Tap any other number", "flag its neighbours that must be mines"),
             ("Hold a number", "pin it to keep its neighbours highlighted"),
-            ("Hold a second number", "highlight the neighbours only it has"),
+            ("Hold a second number", "highlight the neighbours only it has, or open them when the pins prove them safe"),
             ("Drag", "move the board"),
             ("Pinch", "zoom"),
             ("Tap small cells", "zoom in on them"),
@@ -2729,7 +2755,7 @@ impl App {
             return self.draw_help_touch(can_close);
         }
         let s = self.s;
-        const LINES: [(&str, &str); 26] = [
+        const LINES: [(&str, &str); 27] = [
             ("", "Each square grid is one slice of the 4D board."),
             ("", "Labels above the slices give z, labels to their left give w."),
             ("", "A number counts the mines among its neighbours: the 3x3 block around it,"),
@@ -2742,6 +2768,7 @@ impl App {
             ("Left click any other number", "flag its neighbours that must be mines"),
             ("Middle click or P", "pin a number to keep its neighbours highlighted"),
             ("Pin a second number", "highlight the neighbours only it has"),
+            ("When those must be safe", "the second pin opens them"),
             ("Hold Shift", "dim every cell but the cursor's neighbours"),
             ("Wheel, + and -", "zoom"),
             ("Drag", "move the board"),
@@ -2778,7 +2805,7 @@ impl App {
         let t0 = get_time();
         let auto = if screen_dpi_scale() <= 1.0 && screen_height() > 1500.0 { 2.0 } else { 1.0 };
         // Never so big that the menu and help panels fall off the window.
-        let room = (screen_width() / 700.0).min(screen_height() / 716.0);
+        let room = (screen_width() / 700.0).min(screen_height() / 740.0);
         let mut s = (auto * self.set.scale).min(room).max(0.4);
         let size = vec2(screen_width(), screen_height());
         if self.touch {

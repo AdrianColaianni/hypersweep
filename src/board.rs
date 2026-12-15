@@ -314,18 +314,33 @@ impl Board {
             return false;
         }
         let grid = self.grid.clone();
+        self.open_all(grid.nbrs(i), out)
+    }
+
+    /// Opens the hidden cells among `cells`.
+    pub fn open_all(&mut self, cells: &[u32], out: &mut Vec<(u32, u16)>) -> bool {
         // A wrong flag means a mine sits among the cells to open: hit it first.
-        if let Some(&m) = grid
-            .nbrs(i)
-            .iter()
-            .find(|&&j| self.state[j as usize] == HIDDEN && self.mine[j as usize])
-        {
+        if let Some(&m) = cells.iter().find(|&&j| self.state[j as usize] == HIDDEN && self.mine[j as usize]) {
             return self.reveal(m as usize, out);
         }
-        for &j in grid.nbrs(i) {
-            self.reveal(j as usize, out);
+        let mut changed = false;
+        for &j in cells {
+            changed |= self.reveal(j as usize, out);
         }
-        true
+        changed
+    }
+
+    /// The hidden cells that only `b` touches, if `a` proves them safe: both numbers need as many
+    /// mines, and every hidden cell of `a` is one of `b`'s, so all the mines of `b` lie in those.
+    pub fn safe_beyond(&self, a: usize, b: usize) -> Vec<u32> {
+        let num = |c: usize| self.state[c] == REVEALED && self.count[c] > 0;
+        let need = |c: usize| self.count[c] as i32 - self.flag_adj[c] as i32;
+        let hid = |j: &&u32| self.state[**j as usize] == HIDDEN;
+        let (na, nb) = (self.grid.nbrs(a), self.grid.nbrs(b));
+        if !num(a) || !num(b) || need(a) != need(b) || self.hid_adj[a] == 0 || !na.iter().filter(hid).all(|j| nb.contains(j)) {
+            return vec![];
+        }
+        nb.iter().filter(hid).filter(|j| !na.contains(j)).copied().collect()
     }
 
     /// Can a flag click on this number flag all its hidden neighbours?
