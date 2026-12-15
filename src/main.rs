@@ -8,6 +8,7 @@ use board::*;
 use macroquad::prelude::*;
 use solver::{deduce, generate, Generated};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use theme::{pal, rgb};
@@ -2817,6 +2818,13 @@ fn x_focus() -> Option<u64> {
 /// Wakes the sleeping event loop the given number of seconds from now. A newer call replaces the wait.
 type Waker = Box<dyn Fn(f64)>;
 
+/// Frames the game loop has begun. The waker on X11 reads it to tell whether its wake-up drew one.
+static FRAMES: AtomicU32 = AtomicU32::new(0);
+/// How long the waker on X11 gives a wake-up to start a frame before it sends another. Less than
+/// one refresh of a 280 Hz screen, so a wake-up that was lost costs no frame on most screens.
+#[cfg(target_os = "linux")]
+const WAKE_AGAIN: Duration = Duration::from_millis(2);
+
 /// Starts a thread that wakes the sleeping event loop a given number of seconds after each message.
 ///
 /// With `blocking_event_loop`, miniquad on X11 sleeps in XNextEvent until an X event comes in, and
@@ -2826,6 +2834,12 @@ type Waker = Box<dyn Fn(f64)>;
 /// game's own X connection, and the thread sends it a press of mouse button 6 over a second
 /// connection. miniquad does not check which window an event is for and reads the press as one
 /// notch of sideways wheel, which this game does not use, and macroquad then draws a frame.
+///
+/// One press does not always draw a frame. miniquad counts the events that wait, and when no frame
+/// is due it reads that many and one more. A press that comes in while a frame is still on its way
+/// to the screen waits with the rest: miniquad reads it, notes that a frame is due, and then sleeps
+/// for the one more, until the mouse moves. So the thread presses again every `WAKE_AGAIN` until
+/// the game loop begins a frame. miniquad draws one frame however many presses it reads.
 ///
 /// None means there is no X11 with GLX, and the caller must ask for every frame itself.
 #[cfg(target_os = "linux")]
@@ -2859,21 +2873,42 @@ fn spawn_waker() -> Option<Waker> {
             ev.xbutton.type_0 = 4;
             ev.xbutton.window = win;
             ev.xbutton.button = 6;
-            let mut wait = None;
+            let mut wake = move || {
+                send(own as Dpy, win, 0, 0, &mut ev);
+                flush(own as Dpy);
+            };
+            // What the thread waits for: a message, the moment to wake the loop, or the frame that
+            // the wake-up is for. The last holds the count of frames from before the wake-up.
+            enum Wait {
+                Message,
+                Timer(f64),
+                Frame(u32),
+            }
+            let mut wait = Wait::Message;
             loop {
                 wait = match wait {
-                    None => match rx.recv() {
-                        Ok(s) => Some(s),
+                    Wait::Message => match rx.recv() {
+                        Ok(s) => Wait::Timer(s),
                         Err(_) => return,
                     },
                     // A newer message replaces the wait.
-                    Some(s) => match rx.recv_timeout(Duration::from_secs_f64(s)) {
-                        Ok(s) => Some(s),
+                    Wait::Timer(s) => match rx.recv_timeout(Duration::from_secs_f64(s)) {
+                        Ok(s) => Wait::Timer(s),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            send(own as Dpy, win, 0, 0, &mut ev);
-                            flush(own as Dpy);
-                            None
+                            let n = FRAMES.load(Relaxed);
+                            wake();
+                            Wait::Frame(n)
                         }
+                        Err(_) => return,
+                    },
+                    // No frame yet. miniquad may have read the press and gone back to sleep, so press again.
+                    Wait::Frame(n) => match rx.recv_timeout(WAKE_AGAIN) {
+                        Ok(s) => Wait::Timer(s),
+                        Err(mpsc::RecvTimeoutError::Timeout) if FRAMES.load(Relaxed) == n => {
+                            wake();
+                            Wait::Frame(n)
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => Wait::Message,
                         Err(_) => return,
                     },
                 };
@@ -3060,6 +3095,7 @@ async fn main() {
 
     loop {
         plat::frame_began();
+        FRAMES.fetch_add(1, Relaxed);
         if autoplay >= 0 && app.gen.is_none() {
             let g = app.board.grid.clone();
             if !app.board.placed {
