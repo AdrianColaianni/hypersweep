@@ -233,6 +233,8 @@ struct App {
     font: Font,
     /// What the Christmas theme draws: snow, snow caps and lights.
     decor: xmas::Decor,
+    /// True if the last frame drew a dot that moves: see `idle_frame`.
+    dots_live: bool,
     /// Seconds added to the clock that moves the snow. Tests set it to look at another moment.
     clock: f64,
     set: Settings,
@@ -335,6 +337,7 @@ impl App {
             set,
             seed: 0,
             decor: xmas::Decor::new(),
+            dots_live: false,
             clock: 0.0,
             gen: None,
             fair: None,
@@ -1593,6 +1596,17 @@ impl App {
             held
         };
         let label = 13.0 * s;
+        // The dot on a number that is ready to open its neighbours swells and shrinks, and a ring of
+        // light spreads from it each time it is at its largest. A game that is over has no such move.
+        let live = self.set.anim && !b.over();
+        let beat = if live { (get_time() / DOT_BEAT).fract() as f32 } else { 0.25 };
+        let swell = 0.5 - 0.5 * (beat * std::f32::consts::TAU).cos();
+        let dot_r = (zm * (0.13 + 0.07 * swell)).max(2.5);
+        let dot_col = mix(pal().dot, pal().text, 0.3 * swell);
+        let spread = (beat + 0.5).fract();
+        // The ring stays inside its cell, and a small cell has no room for one.
+        let ring = (live && zm >= 12.0).then(|| (zm * (0.17 + 0.25 * (1.0 - (1.0 - spread).powi(2))), alpha(pal().dot, 0.6 * (1.0 - spread).powi(2))));
+        let mut dots = false;
         let festive = theme::xmas();
         let lights = self.decor_h().0;
         // Numbers go in a second pass. Mixing them with the cell squares would switch
@@ -1631,7 +1645,8 @@ impl App {
                         let i = row + x;
                         let px = (ox + x as f32 * zm).round();
                         let st = b.state[i];
-                        let (hl, ph) = (self.hl[i], self.pin_hl[i]);
+                        // A pin lights the cells that may still hold one of its mines. A flagged cell is settled.
+                        let (hl, ph) = (self.hl[i], if st == FLAGGED { 0 } else { self.pin_hl[i] });
                         let mut open = st == REVEALED;
                         let mut fade = 1.0;
                         if open {
@@ -1691,7 +1706,11 @@ impl App {
                                 let v = if self.set.delta { n - b.flag_adj[i] as i32 } else { n };
                                 if v == 0 {
                                     // All mines flagged: a click opens the rest.
-                                    draw_circle(cx, cy, (zm * 0.16).max(2.5), pal().dot);
+                                    if let Some((r, c)) = ring {
+                                        draw_circle(cx, cy, r, c);
+                                    }
+                                    draw_circle(cx, cy, dot_r, dot_col);
+                                    dots = true;
                                 } else if v < 0 {
                                     texts.push((v, cx, cy, fsize * 0.9, pal().red));
                                 } else {
@@ -1724,6 +1743,7 @@ impl App {
                 }
             }
         }
+        self.dots_live = dots && live;
         // Axis labels. They stay at the edge of the view when the board is scrolled.
         let (wpx, hpx) = (dx as f32 * zm, dy as f32 * zm);
         // Name, count and axis of the slices that run across and down.
@@ -2619,6 +2639,18 @@ impl App {
         self.frame_ms = self.frame_ms * 0.95 + (get_time() - t0) as f32 * 1000.0 * 0.05;
     }
 
+    /// Seconds from the start of one frame to the wake-up for the next while nothing moves but the
+    /// snow or the dots. None when neither shows: the game then sleeps until `next_wake`.
+    fn idle_frame(&self) -> Option<f64> {
+        if theme::xmas() {
+            Some(SNOW_FRAME)
+        } else if self.dots_live && self.screen == Screen::Game {
+            Some(DOT_FRAME)
+        } else {
+            None
+        }
+    }
+
     /// Seconds until the picture next changes with no input. Zero means it is changing now.
     fn next_wake(&self) -> f64 {
         let now = get_time();
@@ -2754,6 +2786,12 @@ fn spawn_waker() -> Option<mpsc::Sender<f64>> {
 /// Those fall unevenly on its refreshes, by 2 ms at most, in which the fastest flake moves a tenth of
 /// a pixel. A phone draws a frame as soon as it is asked, so there the gap is a sixtieth of a second.
 const SNOW_FRAME: f64 = if plat::ANDROID { 1.0 / 60.0 } else { 0.0125 };
+
+/// The same for the dots on numbers that are ready to open their neighbours. They move slowly, so
+/// 30 frames a second show them well and the game sleeps twice as long.
+const DOT_FRAME: f64 = 1.0 / 30.0;
+/// Seconds for a dot to swell and shrink once.
+const DOT_BEAT: f64 = 1.6;
 
 /// Sleep between frames when nothing moves. SWEEPER_NO_SLEEP=1 turns that off and redraws every frame.
 fn sleeps() -> bool {
@@ -2972,9 +3010,9 @@ async fn main() {
         match &waker {
             // In the background there is nothing to draw on. Coming back draws a frame by itself.
             _ if !plat::foreground() => {}
-            // Nothing moves but the snow: sleep between its frames.
-            Some(w) if wait > 0.0 && theme::xmas() => {
-                let left = SNOW_FRAME - (get_time() - app.last_frame);
+            // Nothing moves but the snow or the dots: sleep between their frames.
+            Some(w) if wait > 0.0 && app.idle_frame().is_some() => {
+                let left = app.idle_frame().unwrap_or(0.0) - (get_time() - app.last_frame);
                 if left > 0.0005 {
                     let _ = w.send(left.min(wait));
                 } else {
