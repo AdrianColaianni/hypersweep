@@ -2,8 +2,39 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Hypersweep</title>
-<meta name="description" content="Minesweeper on a 4D grid">
+<title>Hypersweep: 4D Minesweeper</title>
+<meta name="description" content="4D minesweeper in your browser: a break from Factorio and closing timing on your RISC-V core. 80 neighbours to a cell, and no board needs a guess.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Hypersweep: 4D Minesweeper">
+<meta property="og:description" content="A break from Factorio and closing timing on your RISC-V core.">
+<!-- build.sh keeps the next block only when it is told the address of the page, which these lines need in full. -->
+<!--SITE-->
+<link rel="canonical" href="SITE_URL">
+<meta property="og:url" content="SITE_URL">
+<meta property="og:image" content="SITE_URLsocial.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="SITE_URLsocial.png">
+<!--/SITE-->
+<!-- Tells search engines that the page is a game, and a free one. -->
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "VideoGame",
+  "name": "Hypersweep",
+  "alternateName": "Hypersweep: 4D Minesweeper",
+  "description": "Minesweeper on a four-dimensional grid, where a cell has up to 80 neighbours. No-guess boards, hints that show their proof, and undo.",
+  "genre": ["Puzzle", "Logic"],
+  "gamePlatform": ["Web browser", "Android", "Linux"],
+  "applicationCategory": "Game",
+  "operatingSystem": "Any",
+  "playMode": "SinglePlayer",
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+  "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+  "sameAs": "https://github.com/AdrianColaianni/hypersweep"
+}
+</script>
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <meta name="theme-color" content="#191724">
 <link rel="icon" href="icon.png">
@@ -11,6 +42,10 @@
 <style>
 /* The game fills the page. The colour is the game's own background, shown while it loads. */
 html, body { margin: 0; height: 100%; overflow: hidden; background: #191724; }
+/* The words under the game. They show until the game draws its first frame over them. */
+#about { font: 16px/1.5 sans-serif; color: #908caa; max-width: 34em; margin: 0 auto; padding: 18vh 24px 0; }
+#about h1 { font-size: 28px; color: #e0def4; margin: 0 0 12px; }
+#about a { color: #9ccfd8; }
 canvas {
     position: fixed; left: 0; top: 0; width: 100%; height: 100%; height: 100dvh;
     outline: none; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
@@ -18,6 +53,17 @@ canvas {
 </style>
 </head>
 <body>
+<!-- For search engines, and for the moment before the game is ready. The canvas lies over this. -->
+<main id="about">
+<h1>Hypersweep: 4D Minesweeper</h1>
+<p>Loading the game.</p>
+<p>A break from Factorio and closing timing on your RISC-V core. It is not much of a break.</p>
+<p>Minesweeper gives a cell 8 neighbours. This gives it 80. Each square grid on the screen is one slice of a four-dimensional board, and a number counts the mines in nine of them.</p>
+<p>No board needs a guess. A hint shows a safe cell or a mine and the number that proves it. Any move can be undone, even a hit mine. Boards run from 4x4x4x4 to 10x10x10x6, and you can ask for 50,000 cells, which no one should.</p>
+<p>It plays with a mouse, a keyboard or a finger, and saves itself in this browser.</p>
+<p><a href="https://github.com/AdrianColaianni/hypersweep">Source, Android app and Linux package on GitHub</a></p>
+<noscript><p>The game needs JavaScript and WebGL.</p></noscript>
+</main>
 <!-- miniquad's loader looks for this id. The tabindex lets the canvas take keys. -->
 <canvas id="glcanvas" tabindex="1"></canvas>
 <!-- build.sh puts a number made from both files after each "v=", so a browser never pairs an old one with a new one. -->

@@ -1,18 +1,17 @@
 # Builds Hypersweep from the newest commit on GitHub.
-# The repo is private, so the machine needs an SSH key that GitHub accepts.
 pkgname=hypersweep-git
-pkgver=r10.9904da0
+pkgver=r18.9666eec
 pkgrel=1
 pkgdesc="Minesweeper on a 4D grid"
 arch=('x86_64')
 url="https://github.com/AdrianColaianni/hypersweep"
-license=('LicenseRef-none' 'OFL-1.1')
+license=('GPL-3.0-only' 'OFL-1.1')
 depends=('gcc-libs' 'glibc' 'libx11' 'libxi' 'libxkbcommon' 'libglvnd')
 makedepends=('cargo' 'git')
 provides=('hypersweep')
 conflicts=('hypersweep')
 options=('!lto' '!debug')
-source=("hypersweep::git+ssh://git@github.com/AdrianColaianni/hypersweep.git")
+source=("hypersweep::git+https://github.com/AdrianColaianni/hypersweep.git")
 sha256sums=('SKIP')
 
 pkgver() {

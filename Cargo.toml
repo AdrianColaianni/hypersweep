@@ -2,6 +2,13 @@
 name = "hypersweep"
 version = "1.3.0"
 edition = "2021"
+description = "4D minesweeper: a break from Factorio and closing timing on your RISC-V core"
+repository = "https://github.com/AdrianColaianni/hypersweep"
+homepage = "https://adriancolaianni.github.io/hypersweep/"
+readme = "README.md"
+license = "GPL-3.0-only"
+keywords = ["minesweeper", "4d", "game", "puzzle", "macroquad"]
+categories = ["games"]
 
 # The Android build: the game as a shared library. Empty on other systems.
 # See packaging/android.

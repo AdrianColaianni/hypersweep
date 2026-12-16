@@ -1,0 +1,50 @@
+# Builds the game for the browser and puts it on GitHub Pages, at
+# https://adriancolaianni.github.io/hypersweep/
+#
+# It runs for each version tag, so the page plays the same game as the release. To put the
+# page up by hand, from master:
+#
+#   gh workflow run pages.yml
+#
+# Set up once: in the repo's settings, Pages must take its source from GitHub Actions, and the
+# github-pages environment must let tags named v* deploy. By default only master may.
+name: Pages
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Two runs at once would race to publish. The later one waits.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        env:
+          SITE_URL: https://adriancolaianni.github.io/hypersweep/
+        run: packaging/web/build.sh
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: target/web
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5
