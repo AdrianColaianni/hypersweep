@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <title>Hypersweep: 4D Minesweeper</title>
-<meta name="description" content="4D minesweeper in your browser: a break from Factorio and closing timing on your RISC-V core. 80 neighbours to a cell, and no board needs a guess.">
+<meta name="description" content="4D minesweeper in your browser, with 80 neighbours to a cell. It has 2D boards too, and no board needs a guess.">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Hypersweep: 4D Minesweeper">
-<meta property="og:description" content="A break from Factorio and closing timing on your RISC-V core.">
+<meta property="og:description" content="Minesweeper on 2D and 4D boards, in your browser.">
 <!-- build.sh keeps the next block only when it is told the address of the page, which these lines need in full. -->
 <!--SITE-->
 <link rel="canonical" href="SITE_URL">
@@ -57,9 +57,8 @@ canvas {
 <main id="about">
 <h1>Hypersweep: 4D Minesweeper</h1>
 <p>Loading the game.</p>
-<p>A break from Factorio and closing timing on your RISC-V core. It is not much of a break.</p>
 <p>Minesweeper gives a cell 8 neighbours. This gives it 80. Each square grid on the screen is one slice of a four-dimensional board, and a number counts the mines in nine of them.</p>
-<p>No board needs a guess. A hint shows a safe cell or a mine and the number that proves it. Any move can be undone, even a hit mine. Boards run from 4x4x4x4 to 10x10x10x6, and you can ask for 50,000 cells, which no one should.</p>
+<p>No board needs a guess. A hint shows a safe cell or a mine and the number that proves it. Any move can be undone, even a hit mine. The 4D boards run from 4x4x4x4 to 10x10x10x6, the 2D boards from 9x9 to 30x16, and a custom board can have 50,000 cells.</p>
 <p>It plays with a mouse, a keyboard or a finger, and saves itself in this browser.</p>
 <p><a href="https://github.com/AdrianColaianni/hypersweep">Source, Android app and Linux package on GitHub</a></p>
 <noscript><p>The game needs JavaScript and WebGL.</p></noscript>

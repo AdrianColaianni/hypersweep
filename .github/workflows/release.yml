@@ -1,7 +1,8 @@
 # Builds the APK and the Arch package for a version tag, and puts both on a GitHub release.
 #
-#   git tag -a v1.3.0 -m "Hypersweep 1.3.0"
-#   git push origin master v1.3.0
+#   git push origin master
+#   git tag -a v1.4.0 -m "Hypersweep 1.4.0"
+#   git push origin v1.4.0
 #
 # The secret KEYSTORE_B64 holds the key that signs the APK:
 #
