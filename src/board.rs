@@ -115,7 +115,8 @@ pub struct Board {
     pub revealed: usize,
     pub flags: usize,
     pub exploded: Option<usize>,
-    /// A number opened with all its mines flagged opens its other neighbours, as a blank cell does.
+    /// A number with all its mines flagged opens its other neighbours, as a blank cell does, when
+    /// it opens or when a cell beside it does.
     pub cascade: bool,
 }
 
@@ -251,6 +252,22 @@ impl Board {
         self.hid_adj[i] as usize
     }
 
+    /// One step of the flood in `reveal`: opens the hidden cells around `c` and queues them.
+    fn spread(&mut self, grid: &Grid, c: usize, d: u16, queue: &mut VecDeque<(u32, u16)>) {
+        // A wrong flag by a number leaves a mine among the cells to open: the flood stops on it.
+        if let Some(&m) = grid.nbrs(c).iter().find(|&&j| self.state[j as usize] == HIDDEN && self.mine[j as usize]) {
+            self.exploded = Some(m as usize);
+            self.status = Status::Lost;
+            return;
+        }
+        for &j in grid.nbrs(c) {
+            if self.state[j as usize] == HIDDEN {
+                self.state[j as usize] = REVEALED;
+                queue.push_back((j, d.saturating_add(1)));
+            }
+        }
+    }
+
     /// Opens `i`. Cells opened go to `out` with their flood depth.
     pub fn reveal(&mut self, i: usize, out: &mut Vec<(u32, u16)>) -> bool {
         if self.over() || !self.placed || self.state[i] != HIDDEN {
@@ -272,20 +289,19 @@ impl Board {
             for &j in grid.nbrs(c as usize) {
                 self.hid_adj[j as usize] -= 1;
             }
+            if self.exploded.is_some() {
+                continue;
+            }
             let c = c as usize;
-            if self.exploded.is_some() || !(self.count[c] == 0 || self.cascade && self.flag_adj[c] == self.count[c]) {
-                continue;
+            if self.count[c] == 0 || self.cascade && self.flag_adj[c] == self.count[c] {
+                self.spread(&grid, c, d, &mut queue);
             }
-            // A wrong flag by a number leaves a mine among the cells to open: the flood stops on it.
-            if let Some(&m) = grid.nbrs(c).iter().find(|&&j| self.state[j as usize] == HIDDEN && self.mine[j as usize]) {
-                self.exploded = Some(m as usize);
-                self.status = Status::Lost;
-                continue;
-            }
-            for &j in grid.nbrs(c) {
-                if self.state[j as usize] == HIDDEN {
-                    self.state[j as usize] = REVEALED;
-                    queue.push_back((j, d.saturating_add(1)));
+            if self.cascade {
+                // Numbers that were open before this move and wait for a click.
+                for &j in grid.nbrs(c) {
+                    if self.exploded.is_none() && self.can_chord(j as usize) {
+                        self.spread(&grid, j as usize, d, &mut queue);
+                    }
                 }
             }
         }
@@ -546,6 +562,24 @@ mod tests {
         assert_eq!((b.revealed, b.status, b.exploded), (1, Status::Lost, Some(3)));
         assert_eq!(out, [(2, 0)]);
         audit(&b, "wrong flag");
+    }
+
+    /// The cascade also runs through a number that was open before its last flag went down.
+    #[test]
+    fn cascade_opens_past_older_numbers() {
+        // 5x3 cells, mines at 0 and 8. Cell 6 touches only the first, cell 7 only the second.
+        let g = Arc::new(Grid::new([5, 3, 1, 1]));
+        for (cascade, flag, open, status) in [(false, 0, 2, Status::Playing), (true, 0, 8, Status::Playing), (true, 10, 2, Status::Lost)] {
+            let mut b = Board::new(g.clone(), 2);
+            b.cascade = cascade;
+            b.place((0..15).map(|i| i == 0 || i == 8).collect());
+            let mut out = vec![];
+            assert!(b.reveal(6, &mut out));
+            b.toggle_flag(flag);
+            assert!(b.reveal(7, &mut out));
+            assert_eq!((b.revealed, b.status), (open, status));
+            audit(&b, "older number");
+        }
     }
 
     /// Undo back past the first click must not leave the old mines in place:
