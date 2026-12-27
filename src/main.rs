@@ -43,7 +43,7 @@ struct Preset {
     mines: usize,
 }
 
-const PRESETS: [Preset; 8] = [
+const PRESETS: [Preset; 11] = [
     Preset { name: "Intro", dims: [4, 4, 4, 4], mines: 6 },
     Preset { name: "Easy", dims: [6, 6, 4, 4], mines: 17 },
     Preset { name: "Medium", dims: [6, 6, 6, 4], mines: 35 },
@@ -52,7 +52,39 @@ const PRESETS: [Preset; 8] = [
     Preset { name: "Huge", dims: [10, 10, 10, 6], mines: 360 },
     Preset { name: "3D", dims: [7, 7, 7, 1], mines: 27 },
     Preset { name: "3D Hard", dims: [10, 10, 10, 1], mines: 120 },
+    Preset { name: "2D Easy", dims: [9, 9, 1, 1], mines: 10 },
+    Preset { name: "2D Medium", dims: [16, 16, 1, 1], mines: 40 },
+    Preset { name: "2D Hard", dims: [30, 16, 1, 1], mines: 99 },
 ];
+
+/// The keys that start the presets from the menu, and how the menu names them.
+const PRESET_KEYS: [(KeyCode, &str); PRESETS.len()] = [
+    (KeyCode::Key1, "1"),
+    (KeyCode::Key2, "2"),
+    (KeyCode::Key3, "3"),
+    (KeyCode::Key4, "4"),
+    (KeyCode::Key5, "5"),
+    (KeyCode::Key6, "6"),
+    (KeyCode::Key7, "7"),
+    (KeyCode::Key8, "8"),
+    (KeyCode::Key9, "9"),
+    (KeyCode::Key0, "0"),
+    (KeyCode::Minus, "-"),
+];
+
+/// A 2D board: one slice and nothing else.
+fn is_flat(dims: [usize; 4]) -> bool {
+    dims[2] == 1 && dims[3] == 1
+}
+
+/// The board's size and mines in words. A 2D board gives two sides only.
+fn size_text(d: [usize; 4], mines: usize) -> String {
+    if is_flat(d) {
+        format!("{}x{}, {mines} mines", d[0], d[1])
+    } else {
+        format!("{}x{}x{}x{}, {mines} mines", d[0], d[1], d[2], d[3])
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Screen {
@@ -331,6 +363,7 @@ struct App {
     /// The app was in the background last frame.
     away: bool,
     /// Slices run down the screen along z and across along w, not the other way.
+    /// A 2D board has one slice, so there x and y trade places instead: see `turned`.
     flip: bool,
     /// Density and insets come from the command line, not the system.
     fixed: bool,
@@ -889,8 +922,25 @@ impl App {
         }
     }
 
+    fn flat(&self) -> bool {
+        is_flat(self.board.grid.dims)
+    }
+
+    /// A 2D board that lies on its side: x runs down the screen and y across.
+    fn turned(&self) -> bool {
+        self.flip && self.flat()
+    }
+
+    /// Swaps x and y if the board is turned. This maps cells to the screen and back.
+    fn turn(&self, mut c: [usize; 4]) -> [usize; 4] {
+        if self.turned() {
+            c.swap(0, 1);
+        }
+        c
+    }
+
     fn world(&self) -> Vec2 {
-        let [x, y, mut z, mut w] = self.board.grid.dims.map(|d| d as f32);
+        let [x, y, mut z, mut w] = self.turn(self.board.grid.dims).map(|d| d as f32);
         if self.flip {
             (z, w) = (w, z);
         }
@@ -900,9 +950,13 @@ impl App {
     /// Left and top margins of the board at full view, and the room left for it.
     fn area(&self) -> (f32, f32, f32, f32) {
         let s = self.s;
-        let (mut lm, tm, mut m) = (40.0 * s, 26.0 * s, 14.0 * s);
+        let (mut lm, mut tm, mut m) = (40.0 * s, 26.0 * s, 14.0 * s);
         if self.touch {
             (lm, m) = (28.0 * s + self.left(), 8.0 * s);
+        }
+        if self.flat() {
+            // One slice needs no labels, so no room for them.
+            (lm, tm) = (m + self.left(), m);
         }
         let (lights, drift) = self.decor_h();
         let (tm, m_low) = (tm + lights, m + drift);
@@ -911,12 +965,18 @@ impl App {
         (lm, tm, aw, ah)
     }
 
-    /// On an upright phone a board with more z than w fits better with z down the screen.
+    /// On an upright phone a board with more z than w fits better with z down the screen,
+    /// and a wide 2D board fits better on its side.
     fn pick_flip(&mut self) {
         let [x, y, z, w] = self.board.grid.dims.map(|d| d as f32);
         let (_, _, aw, ah) = self.area();
         let fit = |a: f32, b: f32| (aw / (a * x + (a - 1.0) * GAP)).min(ah / (b * y + (b - 1.0) * GAP));
-        let want = self.touch && fit(w, z) > fit(z, w) * 1.15;
+        let (as_is, other) = if self.flat() {
+            ((aw / x).min(ah / y), (aw / y).min(ah / x))
+        } else {
+            (fit(z, w), fit(w, z))
+        };
+        let want = self.touch && other > as_is * 1.15;
         if want != self.flip {
             self.flip = want;
             self.auto_fit = true;
@@ -964,8 +1024,8 @@ impl App {
     }
 
     fn cell_pos(&self, i: usize) -> Vec2 {
-        let d = self.board.grid.dims;
-        let c = self.board.grid.coords(i);
+        let d = self.turn(self.board.grid.dims);
+        let c = self.turn(self.board.grid.coords(i));
         let (col, row) = if self.flip { (c[3], c[2]) } else { (c[2], c[3]) };
         self.off
             + vec2(
@@ -975,7 +1035,7 @@ impl App {
     }
 
     fn cell_at(&self, p: Vec2) -> Option<usize> {
-        let d = self.board.grid.dims;
+        let d = self.turn(self.board.grid.dims);
         let u = (p - self.off) / self.zoom;
         if u.x < 0.0 || u.y < 0.0 {
             return None;
@@ -984,7 +1044,7 @@ impl App {
         let (z, w) = ((u.x / sx).floor(), (u.y / sy).floor());
         let (x, y) = ((u.x - z * sx).floor() as usize, (u.y - w * sy).floor() as usize);
         let (z, w) = if self.flip { (w as usize, z as usize) } else { (z as usize, w as usize) };
-        (x < d[0] && y < d[1] && z < d[2] && w < d[3]).then(|| self.board.grid.index([x, y, z, w]))
+        (x < d[0] && y < d[1] && z < d[2] && w < d[3]).then(|| self.board.grid.index(self.turn([x, y, z, w])))
     }
 
     fn ensure_visible(&mut self, i: usize) {
@@ -1326,9 +1386,7 @@ impl App {
             return;
         }
         if self.screen == Screen::Menu {
-            use KeyCode::*;
-            const KEYS: [KeyCode; 8] = [Key1, Key2, Key3, Key4, Key5, Key6, Key7, Key8];
-            for (k, p) in KEYS.iter().zip(PRESETS.iter()) {
+            for ((k, _), p) in PRESET_KEYS.iter().zip(PRESETS.iter()) {
                 if is_key_pressed(*k) {
                     self.new_game(p.dims, p.mines);
                 }
@@ -1382,7 +1440,12 @@ impl App {
         ] {
             if self.key_rep(k) {
                 // On a turned board the keys still follow the screen.
-                let axis = if self.flip && axis >= 2 { 5 - axis } else { axis };
+                let axis = match (self.flat(), self.flip) {
+                    // A 2D board has no z or w, so W A S D do what the arrows do.
+                    (true, turned) => axis % 2 ^ turned as usize,
+                    (false, true) if axis >= 2 => 5 - axis,
+                    _ => axis,
+                };
                 self.move_focus(axis, dir);
             }
         }
@@ -1619,7 +1682,9 @@ impl App {
 
     fn draw_board(&mut self) {
         let g = self.board.grid.clone();
-        let [dx, dy, dz, dw] = g.dims;
+        let turned = self.turned();
+        // Sides as they lie on the screen.
+        let [dx, dy, dz, dw] = self.turn(g.dims);
         // Refresh the neighbour highlight.
         if self.hl_for != self.focus {
             if let Some(o) = self.hl_for {
@@ -1665,7 +1730,7 @@ impl App {
         let side = zm - 2.0 * pad;
         let fsize = zm * 0.6;
         let draw_nums = zm >= 9.0;
-        let fc = self.focus.map(|f| g.coords(f));
+        let fc = self.focus.map(|f| self.turn(g.coords(f)));
         let lost = b.status == Status::Lost;
         let won = b.status == Status::Won;
         // A held left button shows what the click will open.
@@ -1726,9 +1791,10 @@ impl App {
                 let y1 = (((bot - oy) / zm).ceil().max(0.0) as usize).min(dy);
                 for y in y0..y1 {
                     let py = (oy + y as f32 * zm).round();
-                    let row = g.index([0, y, z, w]);
+                    // The first cell of this line, and the step from each cell to the next.
+                    let (row, step) = if turned { (y, dy) } else { (g.index([0, y, z, w]), 1) };
                     for x in x0..x1 {
-                        let i = row + x;
+                        let i = row + x * step;
                         let px = (ox + x as f32 * zm).round();
                         let st = b.state[i];
                         // A pin lights the cells that may still hold one of its mines. A flagged cell is settled.
@@ -1834,7 +1900,8 @@ impl App {
         let (wpx, hpx) = (dx as f32 * zm, dy as f32 * zm);
         // Name, count and axis of the slices that run across and down.
         let (across, down) = if flip { (('w', dw, 3), ('z', dz, 2)) } else { (('z', dz, 2), ('w', dw, 3)) };
-        if wpx > 30.0 * s {
+        let labels = !self.flat();
+        if labels && wpx > 30.0 * s {
             let ly = (self.off.y - label - if festive { 3.0 * s } else { 0.0 }).max(top + lights + label);
             for z in 0..across.1 {
                 let cx = self.off.x + z as f32 * (dx as f32 + GAP) * zm + wpx / 2.0;
@@ -1850,7 +1917,7 @@ impl App {
                 self.ctext(&t, cx, ly, label, if near { pal().text } else { pal().dim });
             }
         }
-        if hpx > 16.0 * s {
+        if labels && hpx > 16.0 * s {
             for w in 0..down.1 {
                 let cy = self.off.y + w as f32 * (dy as f32 + GAP) * zm + hpx / 2.0;
                 if cy < top || cy > bot {
@@ -1955,14 +2022,13 @@ impl App {
     /// How the game stands, longest form first, and the colour to say it in.
     fn status_forms(&self) -> (Vec<String>, Color) {
         let (b, touch) = (&self.board, self.touch);
-        let d = b.grid.dims;
         let fair = match self.fair {
             Some(true) => "  -  no guess needed",
             Some(false) => "  -  may need a guess",
             None => "",
         };
         let left = b.grid.n - b.mines.min(b.grid.n) - b.revealed;
-        let size = format!("{}x{}x{}x{}, {} mines", d[0], d[1], d[2], d[3], b.mines);
+        let size = size_text(b.grid.dims, b.mines);
         let t = fmt_time(self.elapsed);
         if self.gen.is_some() {
             return (vec!["Generating board...".to_string(), "Generating...".to_string()], pal().gold);
@@ -2013,8 +2079,12 @@ impl App {
         }
         // Facts about a cell are part of the board, which a paused game hides.
         self.focus.filter(|_| !self.paused).map(|f| {
-            let c = b.grid.coords(f);
-            let mut t = format!("x{} y{} z{} w{}", c[0] + 1, c[1] + 1, c[2] + 1, c[3] + 1);
+            // Turned or not, x is the place across the screen.
+            let c = self.turn(b.grid.coords(f));
+            let mut t = format!("x{} y{}", c[0] + 1, c[1] + 1);
+            if !self.flat() {
+                t += &format!(" z{} w{}", c[2] + 1, c[3] + 1);
+            }
             let num = |c: usize| b.state[c] == REVEALED && b.count[c] > 0;
             let need = |c: usize| b.count[c] as i32 - b.flag_adj[c] as i32;
             // With two pins the bar sets them against each other, else the pin against the cursor.
@@ -2190,8 +2260,7 @@ impl App {
         self.draw_flag(lx - ic - 2.0 * s, mid - ic / 2.0, ic, pal().red);
 
         // Status in the middle. Longest first; the first one that fits is shown.
-        let d = b.grid.dims;
-        let size = format!("{}x{}x{}x{}, {} mines", d[0], d[1], d[2], d[3], b.mines);
+        let size = size_text(b.grid.dims, b.mines);
         let (forms, col) = self.status_forms();
         let room = lx - ic - x - if narrow { 8.0 } else { 20.0 } * s;
         if let Some(status) = forms.iter().find(|f| self.tw(f, 15.0 * s) < room) {
@@ -2337,9 +2406,8 @@ impl App {
             let rr = Rect::new(x + (k % per) as f32 * (pw + gap), y + (k / per) as f32 * (ph + gap), pw, ph);
             let cur = (p.dims, p.mines) == (self.set.dims, self.set.mines);
             let go = self.button(rr, "", cur);
-            let d = p.dims;
             self.text(p.name, rr.x + 10.0 * s, rr.y + 22.0 * s, 16.0 * s, pal().text);
-            let sub = format!("{}x{}x{}x{}, {} mines", d[0], d[1], d[2], d[3], p.mines);
+            let sub = size_text(p.dims, p.mines);
             self.text(&sub, rr.x + 10.0 * s, rr.y + 42.0 * s, small, if cur { pal().text } else { pal().dim });
             if let Some(t) = self.set.best.get(&best_key(p.dims, p.mines, self.set.fair)) {
                 let t = fmt_time(*t as f64);
@@ -2488,6 +2556,10 @@ impl App {
 
     fn draw_help_touch(&mut self, can_close: bool) {
         let s = self.s;
+        const INTRO_FLAT: [&str; 2] = [
+            "A number counts the mines among the 8 cells around it.",
+            "Tap an open cell to highlight its neighbours.",
+        ];
         const INTRO: [&str; 3] = [
             "Each square grid is one slice of the 4D board. Labels above the slices give z, labels to their left give w.",
             "A number counts the mines among its neighbours: the 3x3 block around it, in its own slice and in each of the 8 slices around that slice.",
@@ -2523,8 +2595,9 @@ impl App {
         let col_w = (w - 28.0 * s) / 2.0;
         // Text, colour, indent, space above.
         let mut lines: Vec<(String, Color, f32, f32)> = vec![];
-        for (k, p) in INTRO.iter().chain(END.iter()).enumerate() {
-            if k == INTRO.len() && land {
+        let intro = if self.flat() { &INTRO_FLAT[..] } else { &INTRO[..] };
+        for (k, p) in intro.iter().chain(END.iter()).enumerate() {
+            if k == intro.len() && land {
                 let cell = |(key, what): (&str, &str)| (key.to_string(), self.wrap(what, f, col_w - key_w));
                 let half = MOVES.len().div_ceil(2);
                 // Space owed to the taller neighbour of the last pair.
@@ -2547,7 +2620,7 @@ impl App {
                 if owed > 0.0 {
                     lines.push((String::new(), pal().text, 0.0, owed - lh));
                 }
-            } else if k == INTRO.len() {
+            } else if k == intro.len() {
                 for (key, what) in MOVES {
                     if two {
                         for (j, l) in self.wrap(what, f, w - key_w).into_iter().enumerate() {
@@ -2603,36 +2676,33 @@ impl App {
             return self.draw_menu_touch();
         }
         let s = self.s;
-        let row = 38.0 * s;
-        let r = self.panel(600.0 * s, 20.0 * s + row * (PRESETS.len() as f32 + 11.1), "Boards and settings");
+        // A line of options, and a line of two boards.
+        let (row, card, gap) = (38.0 * s, 50.0 * s, 6.0 * s);
+        let r = self.panel(600.0 * s, 20.0 * s + card * PRESETS.len().div_ceil(2) as f32 + row * 11.1, "Boards and settings");
         let (x, w) = (r.x + 20.0 * s, r.w - 40.0 * s);
         let mut y = r.y + 56.0 * s;
         let small = 13.0 * s;
 
+        let pw = (w - gap) / 2.0;
         for (k, p) in PRESETS.iter().enumerate() {
-            let rr = Rect::new(x, y, w, row - 6.0 * s);
+            let rr = Rect::new(x + (k % 2) as f32 * (pw + gap), y + (k / 2) as f32 * card, pw, card - gap);
             let cur = (p.dims, p.mines) == (self.set.dims, self.set.mines);
             let go = self.button(rr, "", cur);
-            let d = p.dims;
-            let ty = y + (row - 6.0 * s) / 2.0 + 15.0 * s * 0.36;
-            self.text(&format!("{}   {}", k + 1, p.name), x + 12.0 * s, ty, 15.0 * s, pal().text);
-            self.text(
-                &format!("{}x{}x{}x{},  {} mines", d[0], d[1], d[2], d[3], p.mines),
-                x + 150.0 * s,
-                ty,
-                15.0 * s,
-                pal().text,
-            );
+            let (y1, y2) = (rr.y + 18.0 * s, rr.y + 36.0 * s);
+            let ink = if cur { pal().text } else { pal().dim };
+            self.text(PRESET_KEYS[k].1, rr.x + 12.0 * s, y1, 15.0 * s, ink);
+            self.text(p.name, rr.x + 34.0 * s, y1, 15.0 * s, pal().text);
+            self.text(&size_text(p.dims, p.mines), rr.x + 34.0 * s, y2, small, ink);
             if let Some(t) = self.set.best.get(&best_key(p.dims, p.mines, self.set.fair)) {
                 let t = format!("best {}", fmt_time(*t as f64));
-                self.text(&t, x + w - self.tw(&t, 15.0 * s) - 12.0 * s, ty, 15.0 * s, pal().gold);
+                self.text(&t, rr.x + pw - self.tw(&t, small) - 12.0 * s, y1, small, pal().gold);
             }
             if go {
                 self.new_game(p.dims, p.mines);
                 return;
             }
-            y += row;
         }
+        y += PRESETS.len().div_ceil(2) as f32 * card;
 
         // Custom board.
         y += 8.0 * s;
@@ -2755,11 +2825,14 @@ impl App {
             return self.draw_help_touch(can_close);
         }
         let s = self.s;
-        const LINES: [(&str, &str); 27] = [
+        const INTRO: [(&str, &str); 4] = [
             ("", "Each square grid is one slice of the 4D board."),
             ("", "Labels above the slices give z, labels to their left give w."),
             ("", "A number counts the mines among its neighbours: the 3x3 block around it,"),
             ("", "in its own slice and in each of the 8 slices around that slice."),
+        ];
+        const INTRO_FLAT: [(&str, &str); 1] = [("", "A number counts the mines among the 8 cells around it.")];
+        const LINES: [(&str, &str); 23] = [
             ("", "Hover over a cell to highlight its neighbours."),
             ("", ""),
             ("Left click", "open a cell"),
@@ -2785,9 +2858,11 @@ impl App {
             ("", "Games save automatically and resume at the next launch."),
         ];
         let lh = 24.0 * s;
-        let r = self.panel(680.0 * s, 70.0 * s + lh * LINES.len() as f32, "How to play");
+        let intro = if self.flat() { &INTRO_FLAT[..] } else { &INTRO[..] };
+        let r = self.panel(680.0 * s, 70.0 * s + lh * (intro.len() + LINES.len()) as f32, "How to play");
         let mut y = r.y + 68.0 * s;
-        for (k, v) in LINES {
+        for &(k, v) in intro.iter().chain(&LINES) {
+            let v = if self.flat() && k.starts_with("Arrows") { "move the cursor" } else { v };
             if k.is_empty() {
                 self.text(v, r.x + 20.0 * s, y, 15.0 * s, pal().text);
             } else {

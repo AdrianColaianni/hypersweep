@@ -14,6 +14,7 @@ I've been unhappy with all current 4D minesweeper games so I slopped this up.
 - **Hints.** Press H. The game rings a safe cell or a mine and outlines the number that proves it. Then it refuses to count the game for a best time and submits an anonymous tip to the FBI informing them of your failure.
 - **Undo.** Take back any move, even the mine you just stood on. That one costs you the best time too, but is cheaper than wasting ammunition on your cranium.
 - **Too many boards.** 4x4x4x4 is 256 cells and a kind start. 10x10x10x6 is 6,000 cells and 360 mines: the megabase. You can also ask for 50,000 cells, you sick fuck.
+- **2D.** 9x9, 16x16 and 30x16, 8 neighbours a cell, as your grandmother played it. Nobody will think less of you. Out loud.
 
 It plays with a mouse, a keyboard or a finger. It saves on close and resumes at the next launch.
 
@@ -39,7 +40,7 @@ When two numbers argue over the same cells, pin both. The game lights the cells 
 | H | Hint | Show a safe cell, a mine or a wrong flag |
 | U or Ctrl+Z | Undo | Take back the last move |
 
-Press F1 in the game for the rest. The keyboard alone can play: the arrows and W A S D move a cursor along all four axes.
+Press F1 in the game for the rest. The keyboard alone can play: the arrows and W A S D move a cursor along all four axes. On a 2D board both sets do the same thing.
 
 ## Install
 

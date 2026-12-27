@@ -898,7 +898,7 @@ mod checks {
     /// Dense boards need the repair step. They must still be won by hints alone.
     #[test]
     fn dense_boards_come_out_fair() {
-        for (dims, mines) in [([6, 6, 6, 6], 300), ([5, 5, 5, 5], 100), ([16, 16, 1, 1], 85), ([8, 8, 8, 8], 400), ([6, 5, 4, 1], 40)] {
+        for (dims, mines) in [([6, 6, 6, 6], 300), ([5, 5, 5, 5], 100), ([16, 16, 1, 1], 85), ([30, 16, 1, 1], 99), ([8, 8, 8, 8], 400), ([6, 5, 4, 1], 40)] {
             let g = Arc::new(Grid::new(dims));
             for seed in 0..4 {
                 let first = Rng(seed + 50).below(g.n);
