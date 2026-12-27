@@ -1,32 +1,30 @@
 # Hypersweep: 4D Minesweeper
 
-*A break from Factorio and closing timing on your RISC-V core.*
+Minesweeper on 2D and 4D boards.
 
 **[Play it in your browser.](https://adriancolaianni.github.io/hypersweep/)** Or put it on [Android or Arch Linux](https://github.com/AdrianColaianni/hypersweep/releases/latest).
 
 ![A game of 4D minesweeper in Hypersweep: the pointer rests on a number and its neighbours light up across nine slices of the board](docs/demo.gif)
 
-I've been unhappy with all current 4D minesweeper games so I slopped this up.
-
 ## What you get
 
-- **No guessing.** Logic alone solves every board. There is no-one else to blame when you fail.
-- **Hints.** Press H. The game rings a safe cell or a mine and outlines the number that proves it. Then it refuses to count the game for a best time and submits an anonymous tip to the FBI informing them of your failure.
-- **Undo.** Take back any move, even the mine you just stood on. That one costs you the best time too, but is cheaper than wasting ammunition on your cranium.
-- **Too many boards.** 4x4x4x4 is 256 cells and a kind start. 10x10x10x6 is 6,000 cells and 360 mines: the megabase. You can also ask for 50,000 cells, you sick fuck.
-- **2D.** 9x9, 16x16 and 30x16, 8 neighbours a cell, as your grandmother played it. Nobody will think less of you. Out loud.
+- **No guessing.** Logic alone solves every board.
+- **Hints.** Press H. The game rings a safe cell or a mine and outlines the number that proves it. A game with a hint sets no best time.
+- **Undo.** Take back any move, even a hit mine. A game with an undone mine sets no best time.
+- **Many board sizes.** The 4D boards run from 4x4x4x4 with 6 mines to 10x10x10x6 with 360. Custom boards go up to 50,000 cells.
+- **2D.** The 2D boards are 9x9, 16x16 and 30x16.
 
 It plays with a mouse, a keyboard or a finger. It saves on close and resumes at the next launch.
 
 ## How 4D minesweeper works
 
-A 4D board wants a 4D window, but no compositor can draw one. Until they fix that, the game cuts the board into flat slices and lays them out in a grid: x and y run inside a slice, z runs across the screen and w runs down it.
+The game cuts the board into flat slices and lays them out in a grid: x and y run inside a slice, z runs across the screen and w runs down it.
 
-A number counts the mines among a cell's neighbours. Those are the 3x3 block around the cell in its own slice, and the same block in each of the 8 slices around that slice. That is 3x3x3x3 less the cell itself: 80. The flat game has 8 and people still lose.
+A number counts the mines among a cell's neighbours. Those are the 3x3 block around the cell in its own slice, and the same block in each of the 8 slices around that slice. That is 3x3x3x3 less the cell itself: 80. On a 2D board it is 8.
 
 ![A 6x6x6x6 minesweeper board with one number pinned and its 80 neighbours lit across nine slices](docs/hard.png)
 
-When two numbers argue over the same cells, pin both. The game lights the cells that only the second one touches, and opens them when the two numbers prove them safe.
+To compare two numbers that share cells, pin both. The game lights the cells that only the second one touches, and opens them when the two numbers prove them safe.
 
 ## Controls
 
@@ -46,11 +44,11 @@ Press F1 in the game for the rest. The keyboard alone can play: the arrows and W
 
 ### Browser
 
-[play it here](https://adriancolaianni.github.io/hypersweep/).  Supports desktop & mobile.
+[Play it here](https://adriancolaianni.github.io/hypersweep/), on a desktop or a phone.
 
 ### Android
 
-Download the APK from the [latest release](https://github.com/AdrianColaianni/hypersweep/releases/latest) and open it. It runs on Android 6 and later and asks for no permissions. A tap plants a flag and a hold opens a cell, so a stray thumb costs you nothing.
+Download the APK from the [latest release](https://github.com/AdrianColaianni/hypersweep/releases/latest) and open it. It runs on Android 6 and later and asks for no permissions. A tap plants a flag and a hold opens a cell, so a stray tap opens nothing.
 
 <img src="docs/phone.png" width="270" alt="Hypersweep, a 4D minesweeper game, on an Android phone">
 
@@ -75,11 +73,11 @@ makepkg -si
 cargo run --release
 ```
 
-This needs Rust and nothing else. It works on Linux. No one has tried the rest.
+This needs only Rust. It works on Linux and is untested on other systems.
 
 ## Christmas
 
-In December the game hangs up lights and snows on your board. You did not ask for this.
+In December the game adds lights and snow. You can switch the theme on or off in the menu at any time of year.
 
 ![Hypersweep in its Christmas theme, with snow and a string of lights](docs/xmas.png)
 

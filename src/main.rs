@@ -43,15 +43,13 @@ struct Preset {
     mines: usize,
 }
 
-const PRESETS: [Preset; 11] = [
+const PRESETS: [Preset; 9] = [
     Preset { name: "Intro", dims: [4, 4, 4, 4], mines: 6 },
     Preset { name: "Easy", dims: [6, 6, 4, 4], mines: 17 },
     Preset { name: "Medium", dims: [6, 6, 6, 4], mines: 35 },
     Preset { name: "Hard", dims: [6, 6, 6, 6], mines: 65 },
     Preset { name: "Expert", dims: [7, 7, 7, 7], mines: 144 },
     Preset { name: "Huge", dims: [10, 10, 10, 6], mines: 360 },
-    Preset { name: "3D", dims: [7, 7, 7, 1], mines: 27 },
-    Preset { name: "3D Hard", dims: [10, 10, 10, 1], mines: 120 },
     Preset { name: "2D Easy", dims: [9, 9, 1, 1], mines: 10 },
     Preset { name: "2D Medium", dims: [16, 16, 1, 1], mines: 40 },
     Preset { name: "2D Hard", dims: [30, 16, 1, 1], mines: 99 },
@@ -68,8 +66,6 @@ const PRESET_KEYS: [(KeyCode, &str); PRESETS.len()] = [
     (KeyCode::Key7, "7"),
     (KeyCode::Key8, "8"),
     (KeyCode::Key9, "9"),
-    (KeyCode::Key0, "0"),
-    (KeyCode::Minus, "-"),
 ];
 
 /// A 2D board: one slice and nothing else.
