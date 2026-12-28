@@ -201,6 +201,10 @@ enum Hold {
 const MIN_TAP: f32 = 18.0;
 /// The cell size a tap on a small board zooms to, in dp.
 const TAP_ZOOM: f32 = 30.0;
+/// The largest cell size, in dp.
+const MAX_ZOOM: f32 = 128.0;
+/// The font size of a number, as a share of its cell.
+const NUM_SIZE: f32 = 0.6;
 /// Width of the rail that a phone on its side has in place of bars, in dp.
 const RAIL_W: f32 = 86.0;
 /// The buttons of the bars.
@@ -329,8 +333,78 @@ fn fmt_time(t: f64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
+/// The font of the numbers on the board, in a fixed set of sizes.
+///
+/// macroquad keeps each glyph it draws, at each size, in one texture that only grows, and each new
+/// glyph sends the whole texture to the GPU again. A zoom passes through hundreds of sizes, so with
+/// a glyph for each the frames would stall, and more the longer the game runs. So every glyph here
+/// is made ahead of time, and a size in between is drawn from the next one up, scaled down.
+struct Digits {
+    font: Font,
+    /// Font sizes that are ready, smallest first.
+    sizes: Vec<u16>,
+    /// The screen scale and the largest size `sizes` was made for.
+    made_for: (f32, f32),
+}
+
+impl Digits {
+    /// Glyphs up to this many pixels have every size, for scaling blurs small text.
+    const EXACT: f32 = 40.0;
+    /// The largest glyph in pixels. Bigger numbers are scaled up, so the texture fits any GPU.
+    const MOST: f32 = 256.0;
+
+    fn new(font: Font) -> Digits {
+        Digits { font, sizes: vec![], made_for: (0.0, 0.0) }
+    }
+
+    /// The sizes for numbers up to `top`, on a screen with `dpi` pixels to the unit.
+    fn ladder(dpi: f32, top: f32) -> Vec<u16> {
+        let top = top.min(Self::MOST / dpi);
+        let mut sizes = vec![1u16];
+        while let Some(&k) = sizes.last().filter(|&&k| (k as f32) < top) {
+            let next = if k as f32 * dpi < Self::EXACT { k + 1 } else { (k as f32 * 1.1).ceil() as u16 };
+            sizes.push(next);
+        }
+        sizes
+    }
+
+    /// Makes the glyphs for numbers up to `top`. Cheap once they are there. Call it before the
+    /// frame draws any number, since it may replace the texture.
+    fn prepare(&mut self, top: f32) {
+        let dpi = screen_dpi_scale();
+        if self.made_for.0 == dpi && self.made_for.1 >= top {
+            return;
+        }
+        self.made_for = (dpi, top);
+        self.sizes = Self::ladder(dpi, top);
+        // Largest first: the texture then reaches its full size with little in it to move.
+        for &k in self.sizes.iter().rev() {
+            // The same rounding as macroquad's own.
+            self.font.populate_font_cache(&['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '-'], (k as f32 * dpi).ceil() as u16);
+        }
+    }
+
+    /// The size to draw from, and the scale that brings it to `size`.
+    fn pick(sizes: &[u16], size: f32) -> (u16, f32) {
+        let size = size.round().max(1.0);
+        let k = sizes[sizes.partition_point(|&k| (k as f32) < size).min(sizes.len() - 1)];
+        (k, size / k as f32)
+    }
+
+    fn width(&self, t: &str, size: f32) -> f32 {
+        let (k, scale) = Self::pick(&self.sizes, size);
+        measure_text(t, Some(&self.font), k, scale).width
+    }
+
+    fn draw(&self, t: &str, x: f32, y: f32, size: f32, color: Color) {
+        let (font_size, font_scale) = Self::pick(&self.sizes, size);
+        draw_text_ex(t, x.round(), y.round(), TextParams { font: Some(&self.font), font_size, font_scale, color, ..Default::default() });
+    }
+}
+
 struct App {
     font: Font,
+    digits: Digits,
     /// What the Christmas theme draws: snow, snow caps and lights.
     decor: xmas::Decor,
     /// True if the last frame drew a dot that moves: see `idle_frame`.
@@ -441,7 +515,7 @@ struct App {
 }
 
 impl App {
-    fn new(font: Font) -> App {
+    fn new(font: Font, digits: Font) -> App {
         let set = Settings::load();
         theme::set_xmas(set.xmas.unwrap_or_else(theme::december));
         let grid = Arc::new(Grid::new(set.dims));
@@ -449,6 +523,7 @@ impl App {
         let custom = (set.dims, set.mines);
         let mut app = App {
             font,
+            digits: Digits::new(digits),
             board: Board::new(grid, set.mines),
             set,
             seed: 0,
@@ -1103,7 +1178,7 @@ impl App {
 
     fn zoom_at(&mut self, p: Vec2, f: f32) {
         let d = screen_dpi_scale().max(1.0);
-        let (lo, hi) = (self.zoom.min(3.0), self.snap(128.0 * self.s));
+        let (lo, hi) = (self.zoom.min(3.0), self.snap(MAX_ZOOM * self.s));
         let mut new = self.snap((self.zoom * f).clamp(lo, hi));
         if new == self.zoom && f > 1.0 && new < hi {
             new = (new + 1.0 / d).min(hi);
@@ -1345,7 +1420,7 @@ impl App {
             match &self.pinch {
                 Some(p) if p.ids == (ia, ib) => {
                     if p.dist > 0.0 {
-                        let hi = self.snap(128.0 * s);
+                        let hi = self.snap(MAX_ZOOM * s);
                         // No smaller than the whole board in view.
                         let (_, _, aw, ah) = self.area();
                         let wd = self.world();
@@ -1833,7 +1908,7 @@ impl App {
         let sw = screen_width();
         let pad = (zm * 0.045).clamp(0.5, 2.0 * s).min(zm * 0.2);
         let side = zm - 2.0 * pad;
-        let fsize = zm * 0.6;
+        let fsize = zm * NUM_SIZE;
         let draw_nums = zm >= 9.0;
         let fc = self.focus.map(|f| self.turn(g.coords(f)));
         let lost = b.status == Status::Lost;
@@ -2034,13 +2109,14 @@ impl App {
         let mut wid = [f32::NAN; 81];
         for (v, cx, cy, size, c) in texts {
             if v < 0 {
-                self.ctext(&v.to_string(), cx, cy, size, c);
+                let t = v.to_string();
+                self.digits.draw(&t, cx - self.digits.width(&t, size) / 2.0, cy + size * 0.36, size, c);
             } else {
                 let (t, wd) = (&self.nums[v as usize], &mut wid[v as usize]);
                 if wd.is_nan() {
-                    *wd = self.tw(t, size);
+                    *wd = self.digits.width(t, size);
                 }
-                self.text(t, cx - *wd / 2.0, cy + size * 0.36, size, c);
+                self.digits.draw(t, cx - *wd / 2.0, cy + size * 0.36, size, c);
             }
         }
 
@@ -3046,6 +3122,7 @@ impl App {
                 self.clamp_view();
             }
         }
+        self.digits.prepare(MAX_ZOOM * NUM_SIZE * self.s);
         // A phone that turns keeps the cell in the middle of the view there.
         let (lm, tm, aw, ah) = self.area();
         let mid = vec2(lm + aw / 2.0, self.top_h() + tm + ah / 2.0);
@@ -3494,8 +3571,8 @@ fn conf() -> macroquad::conf::Conf {
 
 #[macroquad::main(conf)]
 async fn main() {
-    let font = load_ttf_font_from_bytes(include_bytes!("../assets/font.ttf")).expect("font");
-    let mut app = App::new(font);
+    let font = || load_ttf_font_from_bytes(include_bytes!("../assets/font.ttf")).expect("font");
+    let mut app = App::new(font(), font());
 
     // Test hooks: --rail left|right, --preset N, --level 4d|2d[:N] (progressive mode, at level N), --boom (open a mine
     // after --autoplay), --dims AxBxCxD, --mines N, --autoplay STEPS, --open PCT, --zoom Z, --size WxH,
@@ -3726,6 +3803,20 @@ mod tests {
             for p in PRESETS.iter().filter(|p| is_flat(p.dims) == flat) {
                 let cube = flat || p.dims.iter().all(|&d| d == p.dims[0]);
                 assert!(!cube || met.contains(&(p.dims, p.mines)), "{} is not a level", p.name);
+            }
+        }
+    }
+
+    #[test]
+    fn digits_have_a_size_for_every_zoom() {
+        for (dpi, top) in [(1.0, 76.8), (1.0, 211.2), (2.0, 76.8), (3.0, 76.8), (1.0, 900.0)] {
+            let sizes = Digits::ladder(dpi, top);
+            assert!(sizes.len() < 70, "{}", sizes.len());
+            assert!(sizes.windows(2).all(|w| w[0] < w[1]));
+            for size in 1..=(top.min(Digits::MOST / dpi) as u16) {
+                let (k, scale) = Digits::pick(&sizes, size as f32);
+                assert!(k >= size && scale > 0.85, "{size} from {k}");
+                assert!(size as f32 * dpi > Digits::EXACT || k == size, "{size} from {k}");
             }
         }
     }
