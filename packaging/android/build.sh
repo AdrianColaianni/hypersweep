@@ -94,6 +94,13 @@ stop='QuadNative.activityOnDestroy();'
 grep -q "^ *$stop\$" "$miniquad/java/MainActivity.java" \
     || die "miniquad's MainActivity.java has no '$stop'. Did miniquad change?"
 script+=("-e" "/^ *$stop\$/d")
+# miniquad's key listener says it used every key, so Android never acts on the
+# volume, media and other system keys. Hand those back, all but Back, which
+# the game uses.
+on_key='public boolean onKey(View v, int keyCode, KeyEvent event) {'
+grep -q "^ *$on_key\$" "$miniquad/java/MainActivity.java" \
+    || die "miniquad's MainActivity.java has no '$on_key'. Did miniquad change?"
+script+=("-e" "/^ *$on_key\$/a if (event.isSystem() && keyCode != KeyEvent.KEYCODE_BACK) return false;")
 sed "${script[@]}" "$miniquad/java/MainActivity.java" > "$pkg_dir/MainActivity.java"
 javac -nowarn -Xlint:-options -source 11 -target 11 -encoding UTF-8 \
     -classpath "$platform_jar" -d "$out/classes" $(find "$out/java" -name '*.java')
