@@ -1049,7 +1049,10 @@ impl App {
         let s = self.s;
         let (mut lm, mut tm, mut m) = (40.0 * s, 26.0 * s, 14.0 * s);
         if self.touch {
-            (lm, m) = (28.0 * s + self.left(), 8.0 * s);
+            // A label with two digits is wider.
+            let d = self.board.grid.dims;
+            let wide = if d[2].max(d[3]) >= 10 { 8.0 * s } else { 0.0 };
+            (lm, tm, m) = (28.0 * s + wide + self.left(), 23.0 * s, 8.0 * s);
         }
         if self.flat() {
             // One slice needs no labels, so no room for them.
@@ -1861,7 +1864,6 @@ impl App {
         let ring = (live && zm >= 12.0).then(|| (zm * (0.17 + 0.25 * (1.0 - (1.0 - spread).powi(2))), alpha(pal().dot, 0.6 * (1.0 - spread).powi(2))));
         let mut dots = false;
         let festive = theme::xmas();
-        let lights = self.decor_h().0;
         // Numbers go in a second pass. Mixing them with the cell squares would switch
         // texture on every cell, and each switch costs a GPU draw call.
         let mut texts: Vec<(i32, f32, f32, f32, Color)> = vec![];
@@ -1998,23 +2000,19 @@ impl App {
             }
         }
         self.dots_live = dots && live;
-        // Axis labels. They stay at the edge of the view when the board is scrolled.
+        // Axis labels. They stay beside the board, so they leave the view when it is scrolled.
         let (wpx, hpx) = (dx as f32 * zm, dy as f32 * zm);
         // Name, count and axis of the slices that run across and down.
         let (across, down) = if flip { (('w', dw, 3), ('z', dz, 2)) } else { (('z', dz, 2), ('w', dw, 3)) };
         let labels = !self.flat();
         if labels && wpx > 30.0 * s {
-            let ly = (self.off.y - label - if festive { 3.0 * s } else { 0.0 }).max(top + lights + label);
+            let ly = self.off.y - label - if festive { 3.0 * s } else { 0.0 };
             for z in 0..across.1 {
                 let cx = self.off.x + z as f32 * (dx as f32 + GAP) * zm + wpx / 2.0;
                 if cx < 0.0 || cx > sw {
                     continue;
                 }
                 let t = format!("{}{}", across.0, z + 1);
-                let tw = self.tw(&t, label);
-                if ly > self.off.y - label + 0.5 {
-                    draw_rectangle(cx - tw / 2.0 - 4.0 * s, ly - label * 0.75, tw + 8.0 * s, label * 1.5, alpha(pal().bg, 0.85));
-                }
                 let near = fc.map_or(false, |c| c[across.2].abs_diff(z) <= 1);
                 self.ctext(&t, cx, ly, label, if near { pal().text } else { pal().dim });
             }
@@ -2027,10 +2025,7 @@ impl App {
                 }
                 let t = format!("{}{}", down.0, w + 1);
                 let tw = self.tw(&t, label);
-                let lx = (self.off.x - tw - 10.0 * s).max(4.0 * s + self.left());
-                if lx > self.off.x - tw - 10.0 * s {
-                    draw_rectangle(lx - 3.0 * s, cy - label * 0.75, tw + 6.0 * s, label * 1.5, alpha(pal().bg, 0.85));
-                }
+                let lx = self.off.x - tw - 10.0 * s;
                 let near = fc.map_or(false, |c| c[down.2].abs_diff(w) <= 1);
                 self.text(&t, lx, cy + label * 0.36, label, if near { pal().text } else { pal().dim });
             }
