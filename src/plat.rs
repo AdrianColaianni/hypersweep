@@ -91,6 +91,40 @@ pub fn ask_frame() {
 #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 pub fn frame_began() {}
 
+/// True if a finger event waits to be read. Only a phone has any.
+#[cfg(not(target_os = "android"))]
+pub fn touches_wait() -> bool {
+    false
+}
+
+/// Asks for the screen's fastest refresh, or leaves the rate to the system. Only a phone has a say.
+#[cfg(not(target_os = "android"))]
+pub fn fast_screen(_on: bool) {}
+
+/// True if the machine runs on its battery, so that motion for show should cost less.
+/// Looks only twice a minute, so call it as often as you like.
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+pub fn on_battery() -> bool {
+    use std::cell::Cell;
+    thread_local!(static SEEN: Cell<(f64, bool)> = const { Cell::new((f64::MIN, false)) });
+    let (at, on) = SEEN.get();
+    if clock() - at < 30.0 {
+        return on;
+    }
+    let on = discharging(std::path::Path::new("/sys/class/power_supply"));
+    SEEN.set((clock(), on));
+    on
+}
+
+/// Linux lists the batteries of mice and headsets too. Those have the scope "Device".
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+fn discharging(dir: &std::path::Path) -> bool {
+    let is = |p: PathBuf, want: &str| std::fs::read_to_string(p).is_ok_and(|t| t.trim() == want);
+    std::fs::read_dir(dir).is_ok_and(|all| {
+        all.flatten().map(|e| e.path()).any(|p| is(p.join("status"), "Discharging") && is(p.join("type"), "Battery") && !is(p.join("scope"), "Device"))
+    })
+}
+
 /// Finger events since the last call. Only a phone has any: see the Android version.
 #[cfg(not(target_os = "android"))]
 pub fn take_touches() -> Vec<(u8, u64, f32, f32)> {
@@ -117,6 +151,8 @@ mod web {
         /// 1 if the main pointer is a finger.
         pub fn hs_coarse() -> i32;
         pub fn hs_buzz();
+        /// 1 if the device runs on its battery, as far as the browser tells.
+        pub fn hs_battery() -> i32;
     }
 
     thread_local! {
@@ -128,7 +164,7 @@ mod web {
     /// Raise both when the `hs_` calls change.
     #[no_mangle]
     extern "C" fn hypersweep_crate_version() -> u32 {
-        1
+        2
     }
 }
 
@@ -181,6 +217,13 @@ pub fn clock() -> f64 {
 #[cfg(target_arch = "wasm32")]
 pub fn fingers() -> bool {
     unsafe { web::hs_coarse() != 0 }
+}
+
+/// True if the device runs on its battery, so that motion for show should cost less. Few browsers
+/// tell, so a phone or tablet always counts.
+#[cfg(target_arch = "wasm32")]
+pub fn on_battery() -> bool {
+    unsafe { web::hs_battery() != 0 }
 }
 
 /// A short buzz, for when a held finger opens a cell. Not every browser can.
@@ -402,6 +445,27 @@ pub fn haptic() {
     android::call_activity(c"haptic");
 }
 
+/// Asks for the screen's fastest refresh, or leaves the rate to the system.
+///
+/// A phone keeps its screen at the rate a surface asked for as long as the surface shows, even if
+/// the game draws nothing. A fast screen costs power all that time, so ask only while things move.
+#[cfg(target_os = "android")]
+pub fn fast_screen(on: bool) {
+    android::call_activity(if on { c"fastScreen" } else { c"calmScreen" });
+}
+
+/// A phone always counts as running on its battery.
+#[cfg(target_os = "android")]
+pub fn on_battery() -> bool {
+    true
+}
+
+/// True if a finger event waits to be read.
+#[cfg(target_os = "android")]
+pub fn touches_wait() -> bool {
+    !android::TOUCHES.lock().unwrap().is_empty()
+}
+
 /// False from onPause to onResume. The game must not ask for frames then: with no surface to draw
 /// on, miniquad would spin until the player comes back.
 #[cfg(target_os = "android")]
@@ -430,4 +494,30 @@ pub fn frame_began() {
 #[cfg(target_os = "android")]
 pub fn take_touches() -> Vec<(u8, u64, f32, f32)> {
     std::mem::take(&mut *android::TOUCHES.lock().unwrap())
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_arch = "wasm32"))))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_machines_own_battery_counts() {
+        let dir = std::env::temp_dir().join(format!("hypersweep-power-{}", std::process::id()));
+        let put = |name: &str, kind: &str, scope: Option<&str>, status: &str| {
+            let d = dir.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("type"), format!("{kind}\n")).unwrap();
+            std::fs::write(d.join("status"), format!("{status}\n")).unwrap();
+            if let Some(s) = scope {
+                std::fs::write(d.join("scope"), format!("{s}\n")).unwrap();
+            }
+        };
+        assert!(!discharging(&dir));
+        put("mouse", "Battery", Some("Device"), "Discharging");
+        put("BAT0", "Battery", None, "Charging");
+        assert!(!discharging(&dir));
+        put("BAT0", "Battery", None, "Discharging");
+        assert!(discharging(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

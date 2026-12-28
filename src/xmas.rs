@@ -1,10 +1,11 @@
 //! The Christmas theme's sky, snow, snow caps and lights.
 //!
-//! All of it is worked out from the clock: nothing is kept from frame to frame, so a resize, a
-//! zoom or a long sleep cannot upset it.
+//! All of it is worked out from a clock: nothing is kept from frame to frame, so a resize, a zoom or a
+//! long sleep cannot upset it.
 
+use crate::gfx::{add_sprite, draw_ellipse, draw_quad, draw_rectangle, draw_sprite};
 use crate::theme::rgb;
-use macroquad::prelude::*;
+use macroquad::prelude::{screen_height, screen_width, vec2, Color, Rect, WHITE};
 use std::f32::consts::TAU;
 
 /// Height of the string of lights under the top bar, in dp.
@@ -22,13 +23,6 @@ const SKY_LOW: Color = rgb(0x27213b);
 
 /// A flake nearer than this falls in front of the board.
 const NEAR: f32 = 0.66;
-
-// Where each picture sits in the sprite sheet.
-const GLOW: Rect = Rect { x: 0.0, y: 0.0, w: 32.0, h: 32.0 };
-const FLAKE_S: Rect = Rect { x: 32.0, y: 0.0, w: 32.0, h: 32.0 };
-const DISC_S: Rect = Rect { x: 0.0, y: 32.0, w: 16.0, h: 16.0 };
-const DISC_L: Rect = Rect { x: 64.0, y: 0.0, w: 64.0, h: 64.0 };
-const FLAKE_L: Rect = Rect { x: 128.0, y: 0.0, w: 64.0, h: 64.0 };
 
 fn smooth(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
@@ -77,97 +71,51 @@ fn crystal(x: f32, y: f32, len: f32) -> f32 {
 
 /// Columns of points, each column top to bottom, joined to the column before it.
 /// A point with no alpha at the top or bottom of a column gives the shape a soft edge.
-struct Strip {
-    mesh: Mesh,
-    per: usize,
+struct Strip<const N: usize> {
+    last: Option<(f32, [(f32, Color); N])>,
 }
 
-impl Strip {
-    fn new(per: usize) -> Strip {
-        Strip { mesh: Mesh { vertices: Vec::with_capacity(512), indices: Vec::with_capacity(1536), texture: None }, per }
+impl<const N: usize> Strip<N> {
+    fn new() -> Strip<N> {
+        Strip { last: None }
     }
 
-    fn col(&mut self, x: f32, pts: &[(f32, Color)]) {
-        let per = self.per;
-        // macroquad draws at most 5000 indices in one go.
-        if self.mesh.indices.len() + 6 * per > 4500 {
-            // Draw what there is, and carry its last column over so the shape goes on unbroken.
-            let last = self.mesh.vertices[self.mesh.vertices.len() - per..].to_vec();
-            self.end();
-            self.mesh.vertices = last;
-        }
-        let base = self.mesh.vertices.len();
-        for &(y, c) in &pts[..per] {
-            self.mesh.vertices.push(Vertex::new(x, y, 0.0, 0.0, 0.0, c));
-        }
-        if base >= per {
-            for k in 0..per - 1 {
-                let (a, b) = ((base - per + k) as u16, (base + k) as u16);
-                self.mesh.indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+    fn col(&mut self, x: f32, pts: [(f32, Color); N]) {
+        if let Some((x0, old)) = self.last.replace((x, pts)) {
+            for k in 0..N - 1 {
+                let ((a, ca), (b, cb), (c, cc), (d, cd)) = (old[k], pts[k], pts[k + 1], old[k + 1]);
+                draw_quad([vec2(x0, a), vec2(x, b), vec2(x, c), vec2(x0, d)], [ca, cb, cc, cd]);
             }
         }
-    }
-
-    /// Draws what has been added and starts a new shape.
-    fn end(&mut self) {
-        if !self.mesh.indices.is_empty() {
-            draw_mesh(&self.mesh);
-        }
-        self.mesh.vertices.clear();
-        self.mesh.indices.clear();
     }
 }
 
 pub struct Decor {
-    tex: Texture2D,
+    /// A soft ball, and a snow crystal in two sizes, so that neither is shrunk far when drawn.
+    glow: Rect,
+    flake_s: Rect,
+    flake_l: Rect,
 }
 
 impl Decor {
-    /// Paints the sprite sheet: a soft ball, a disc with a clean edge and a snow crystal.
-    /// The disc and the crystal come in two sizes, so that neither is shrunk far when drawn.
+    /// Paints the sprites.
     pub fn new() -> Decor {
-        const W: usize = 256;
-        const H: usize = 64;
-        // White all over. Only the alpha differs, so the edges of a sprite never go dark.
-        let mut px = vec![255u8; W * H * 4];
-        for p in px.chunks_exact_mut(4) {
-            p[3] = 0;
-        }
-        let mut paint = |r: Rect, f: &dyn Fn(f32, f32) -> f32| {
-            for y in 0..r.h as usize {
-                for x in 0..r.w as usize {
-                    let a = f(x as f32 + 0.5 - r.w / 2.0, y as f32 + 0.5 - r.h / 2.0);
-                    px[((r.y as usize + y) * W + r.x as usize + x) * 4 + 3] = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
-                }
-            }
+        let paint = |w: usize, f: &dyn Fn(f32, f32) -> f32| {
+            let mid = |k: usize| k as f32 + 0.5 - w as f32 / 2.0;
+            let px: Vec<u8> = (0..w * w).map(|k| (f(mid(k % w), mid(k / w)).clamp(0.0, 1.0) * 255.0).round() as u8).collect();
+            add_sprite(w, w, &px)
         };
-        paint(GLOW, &|x, y| 1.0 - smooth(0.2, 1.0, (x * x + y * y).sqrt() / 15.0));
-        for r in [DISC_S, DISC_L] {
-            paint(r, &|x, y| r.w / 2.0 - 1.5 - (x * x + y * y).sqrt() + 0.5);
+        Decor {
+            glow: paint(32, &|x, y| 1.0 - smooth(0.2, 1.0, (x * x + y * y).sqrt() / 15.0)),
+            flake_s: paint(32, &|x, y| crystal(x, y, 14.0)),
+            flake_l: paint(64, &|x, y| crystal(x, y, 30.0)),
         }
-        for r in [FLAKE_S, FLAKE_L] {
-            paint(r, &|x, y| crystal(x, y, r.w / 2.0 - 2.0));
-        }
-        let tex = Texture2D::from_rgba8(W as u16, H as u16, &px);
-        tex.set_filter(FilterMode::Linear);
-        Decor { tex }
-    }
-
-    /// One sprite, centred on a point.
-    fn put(&self, src: Rect, cx: f32, cy: f32, w: f32, h: f32, turn: f32, c: Color) {
-        let params = DrawTextureParams { dest_size: Some(vec2(w, h)), source: Some(src), rotation: turn, ..Default::default() };
-        draw_texture_ex(&self.tex, cx - w / 2.0, cy - h / 2.0, c, params);
     }
 
     /// The night sky, a shade lighter towards the ground.
     pub fn sky(&self) {
         let (w, h) = (screen_width(), screen_height());
-        let v = |x, y, c| Vertex::new(x, y, 0.0, 0.0, 0.0, c);
-        draw_mesh(&Mesh {
-            vertices: vec![v(0.0, 0.0, SKY_TOP), v(w, 0.0, SKY_TOP), v(w, h, SKY_LOW), v(0.0, h, SKY_LOW)],
-            indices: vec![0, 1, 2, 0, 2, 3],
-            texture: None,
-        });
+        draw_quad([vec2(0.0, 0.0), vec2(w, 0.0), vec2(w, h), vec2(0.0, h)], [SKY_TOP, SKY_TOP, SKY_LOW, SKY_LOW]);
     }
 
     /// Falling snow at time `t`. The far flakes go behind the board and the near ones in front.
@@ -196,7 +144,7 @@ impl Decor {
             let glint = 0.85 + 0.15 * (t * 1.7 + (hash(i, 6) * TAU) as f64).sin() as f32;
             if !front {
                 let size = (2.4 + 6.0 * depth) * s;
-                self.put(GLOW, x, y, size, size, 0.0, fade(SNOW, (0.3 + 0.9 * depth).min(0.85) * glint));
+                draw_sprite(self.glow, x, y, size, size, 0.0, fade(SNOW, (0.3 + 0.9 * depth).min(0.85) * glint));
                 continue;
             }
             let inside = (x - board.x).min(board.x + board.w - x).min(y - board.y).min(board.y + board.h - y);
@@ -205,17 +153,17 @@ impl Decor {
                 let size = (12.0 + 9.0 * depth) * s;
                 let spin = if hash(i, 8) < 0.5 { -1.0 } else { 1.0 } * (0.2 + 0.5 * hash(i, 9));
                 let turn = (t * spin as f64).rem_euclid(TAU as f64) as f32 + hash(i, 10) * TAU;
-                self.put(if size > 40.0 { FLAKE_L } else { FLAKE_S }, x, y, size, size, turn, fade(SNOW, a));
+                self.flake(x, y, size, turn, a);
             } else {
                 let size = (4.0 + 5.0 * depth) * s;
-                self.put(GLOW, x, y, size, size, 0.0, fade(SNOW, a));
+                draw_sprite(self.glow, x, y, size, size, 0.0, fade(SNOW, a));
             }
         }
     }
 
     /// One large snow crystal, `size` across and turned by `turn`.
     pub fn flake(&self, cx: f32, cy: f32, size: f32, turn: f32, a: f32) {
-        self.put(if size > 40.0 { FLAKE_L } else { FLAKE_S }, cx, cy, size, size, turn, fade(SNOW, a));
+        draw_sprite(if size > 40.0 { self.flake_l } else { self.flake_s }, cx, cy, size, size, turn, fade(SNOW, a));
     }
 
     /// Snow that lies on a ledge from `x0` to `x1` at height `y`, in lumps up to `high` tall.
@@ -228,7 +176,7 @@ impl Decor {
         let end = (high * 1.6).min(w * 0.3);
         let step = (1.5 * s).clamp(2.0, 4.0);
         let cols = (w / step).ceil().max(2.0);
-        let mut strip = Strip::new(3);
+        let mut strip = Strip::new();
         for k in 0..=cols as usize {
             let x = w * k as f32 / cols;
             // The ends are rounded off.
@@ -236,68 +184,70 @@ impl Decor {
             let u = x / s;
             let lump = 0.5 + 0.3 * (u * 0.21 + p1).sin() + 0.2 * (u * 0.47 + p2).sin();
             let top = y - high * (1.0 - e * e).sqrt() * (0.45 + 0.55 * lump);
-            strip.col(x0 + x, &[(top - 1.0, fade(SNOW, 0.0)), (top, SNOW), (y, blend(SNOW, SHADE, 0.6))]);
+            strip.col(x0 + x, [(top - 1.0, fade(SNOW, 0.0)), (top, SNOW), (y, blend(SNOW, SHADE, 0.6))]);
         }
-        strip.end();
     }
 
     /// Snow drifted along the top edge of the bottom bar, deepest in the corners.
     pub fn drift(&self, x0: f32, x1: f32, y: f32, s: f32) {
         let step = (1.5 * s).clamp(2.0, 4.0);
         let cols = ((x1 - x0) / step).ceil().max(2.0);
-        let mut strip = Strip::new(3);
+        let mut strip = Strip::new();
         for k in 0..=cols as usize {
             let x = (x1 - x0) * k as f32 / cols;
             let u = x / s;
             let corner = (-u / 38.0).exp() + (-((x1 - x0) / s - u) / 38.0).exp();
             let high = 4.2 + 2.2 * (u * 0.023 + 1.0).sin() + 1.6 * (u * 0.057 + 2.2).sin() + 1.0 * (u * 0.13 + 4.0).sin() + 7.0 * corner;
             let top = y - high.max(1.2) * s;
-            strip.col(x0 + x, &[(top - 1.0, fade(SNOW, 0.0)), (top, SNOW), (y, SHADE)]);
+            strip.col(x0 + x, [(top - 1.0, fade(SNOW, 0.0)), (top, SNOW), (y, SHADE)]);
         }
-        strip.end();
     }
 
-    /// A string of lights that hangs in loops from `y`, each bulb glowing and fading in its own time.
-    pub fn lights(&self, x0: f32, x1: f32, y: f32, s: f32, t: f64, behind: Color) {
+    /// Where the bulbs of the string from `x0` to `x1` hang, and how many loops it makes.
+    fn string(x0: f32, x1: f32, y: f32, s: f32) -> (usize, impl Fn(f32) -> f32, impl Fn(usize) -> f32) {
         const PER: usize = 4;
         let loops = ((x1 - x0) / (116.0 * s)).round().max(1.0);
         let span = (x1 - x0) / loops;
-        let wire_y = |x: f32| {
+        let wire_y = move |x: f32| {
             let u = ((x - x0) / span).fract();
             y + 1.0 * s + 4.5 * s * 4.0 * u * (1.0 - u)
         };
+        let bulb_x = move |i: usize| x0 + ((i / PER) as f32 + ((i % PER) as f32 + 0.5) / PER as f32) * span;
+        (loops as usize * PER, wire_y, bulb_x)
+    }
+
+    /// The wire of a string of lights that hangs in loops from `y`, and the sockets on it.
+    pub fn wire(&self, x0: f32, x1: f32, y: f32, s: f32) {
+        let (bulbs, wire_y, bulb_x) = Self::string(x0, x1, y, s);
         let half = (0.55 * s).max(0.5);
         let step = (2.0 * s).clamp(2.0, 5.0);
         let cols = ((x1 - x0) / step).ceil().max(2.0);
-        let mut strip = Strip::new(4);
+        let mut strip = Strip::new();
         let clear = fade(WIRE, 0.0);
         for k in 0..=cols as usize {
             let x = x0 + (x1 - x0) * k as f32 / cols;
             let wy = wire_y(x);
-            strip.col(x, &[(wy - half - 1.0, clear), (wy - half, WIRE), (wy + half, WIRE), (wy + half + 1.0, clear)]);
-        }
-        strip.end();
-        let bulbs = loops as usize * PER;
-        let at = |i: usize| {
-            let x = x0 + ((i / PER) as f32 + ((i % PER) as f32 + 0.5) / PER as f32) * span;
-            (x.round(), wire_y(x))
-        };
-        for i in 0..bulbs {
-            let (x, wy) = at(i);
-            draw_rectangle(x - 1.2 * s, wy - 0.3 * s, 2.4 * s, 2.6 * s, SOCKET);
+            strip.col(x, [(wy - half - 1.0, clear), (wy - half, WIRE), (wy + half, WIRE), (wy + half + 1.0, clear)]);
         }
         for i in 0..bulbs {
-            let (x, wy) = at(i);
+            let x = bulb_x(i);
+            draw_rectangle(x.round() - 1.2 * s, wire_y(x) - 0.3 * s, 2.4 * s, 2.6 * s, SOCKET);
+        }
+    }
+
+    /// The bulbs on the wire, each glowing and fading in its own time.
+    pub fn bulbs(&self, x0: f32, x1: f32, y: f32, s: f32, t: f64, behind: Color) {
+        let (bulbs, wire_y, bulb_x) = Self::string(x0, x1, y, s);
+        for i in 0..bulbs {
+            let (x, wy) = (bulb_x(i).round(), wire_y(bulb_x(i)));
             let c = BULBS[i % BULBS.len()];
             let (rate, phase) = (0.7 + 0.9 * hash(i as u32, 11), hash(i as u32, 12) * TAU);
             let lit = smooth(0.0, 1.0, 0.5 + 0.5 * (t * rate as f64 + phase as f64).sin() as f32);
             let cy = wy + 5.6 * s;
             let glow = (20.0 + 16.0 * lit) * s;
-            self.put(GLOW, x, cy, glow, glow, 0.0, fade(c, 0.07 + 0.32 * lit));
-            let (bw, bh) = (5.4 * s, 7.2 * s);
-            let body = blend(blend(c, behind, 0.55), blend(c, WHITE, 0.3), lit);
-            self.put(if bh > 24.0 { DISC_L } else { DISC_S }, x, cy, bw, bh, 0.0, body);
-            self.put(DISC_S, x - 1.0 * s, cy - 1.5 * s, 1.5 * s, 2.0 * s, 0.0, fade(WHITE, 0.2 + 0.5 * lit));
+            draw_sprite(self.glow, x, cy, glow, glow, 0.0, fade(c, 0.07 + 0.32 * lit));
+            draw_ellipse(x, cy, 2.4 * s, 3.2 * s, blend(blend(c, behind, 0.55), blend(c, WHITE, 0.3), lit));
+            draw_ellipse(x - 1.0 * s, cy - 1.5 * s, 0.65 * s, 0.85 * s, fade(WHITE, 0.2 + 0.5 * lit));
         }
     }
 }

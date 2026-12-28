@@ -78,7 +78,7 @@ This needs only Rust. It works on Linux and is untested on other systems.
 
 ## Christmas
 
-In December the game adds lights and snow. You can switch the theme on or off in the menu at any time of year.
+In December the game adds lights and snow. You can switch the theme on or off in the menu at any time of year. To save power, the snow falls at 30 frames a second on battery, and rests after two minutes with no input.
 
 ![Hypersweep in its Christmas theme, with snow and a string of lights](docs/xmas.png)
 

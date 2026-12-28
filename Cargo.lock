@@ -131,6 +131,7 @@ dependencies = [
 name = "hypersweep"
 version = "1.5.0"
 dependencies = [
+ "fontdue",
  "macroquad",
 ]
 

@@ -93,8 +93,54 @@
     }
 
     // Android gives a surface that states no frame rate 60 frames a second,
-    // even on a faster screen. Ask for the fastest rate the screen has at
-    // this size.
+    // even on a faster screen. While things move, ask for the fastest rate the
+    // screen has at this size. A surface that asks holds the screen at that
+    // rate as long as it shows, drawn or not, so take the wish back after.
+    // The game outlives an activity, so this must too.
+    private static boolean fast = true;
+
+    // Called from Rust: plat::fast_screen().
+    public void fastScreen() {
+        setFast(true);
+    }
+
+    public void calmScreen() {
+        setFast(false);
+    }
+
+    private void setFast(final boolean on) {
+        runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    fast = on;
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        askForRate(view.getHolder());
+                    }
+                }
+            });
+    }
+
+    private void askForRate(SurfaceHolder holder) {
+        try {
+            float best = 0;
+            if (fast) {
+                Display display = getDisplay();
+                Display.Mode now = display.getMode();
+                best = now.getRefreshRate();
+                for (Display.Mode mode : display.getSupportedModes()) {
+                    if (mode.getPhysicalWidth() == now.getPhysicalWidth()
+                        && mode.getPhysicalHeight() == now.getPhysicalHeight()) {
+                        best = Math.max(best, mode.getRefreshRate());
+                    }
+                }
+            }
+            // Zero takes back what was asked.
+            holder.getSurface().setFrameRate(best, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+        } catch (RuntimeException e) {
+            // No display or no surface right now. The next change asks again.
+        }
+    }
+
     private void askForFastFrames() {
         if (Build.VERSION.SDK_INT < 30) {
             return;
@@ -102,33 +148,16 @@
         view.getHolder().addCallback(new SurfaceHolder.Callback() {
                 @Override
                 public void surfaceCreated(SurfaceHolder holder) {
-                    ask(holder);
+                    askForRate(holder);
                 }
 
                 @Override
                 public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-                    ask(holder);
+                    askForRate(holder);
                 }
 
                 @Override
                 public void surfaceDestroyed(SurfaceHolder holder) {
-                }
-
-                private void ask(SurfaceHolder holder) {
-                    try {
-                        Display display = getDisplay();
-                        Display.Mode now = display.getMode();
-                        float best = now.getRefreshRate();
-                        for (Display.Mode mode : display.getSupportedModes()) {
-                            if (mode.getPhysicalWidth() == now.getPhysicalWidth()
-                                && mode.getPhysicalHeight() == now.getPhysicalHeight()) {
-                                best = Math.max(best, mode.getRefreshRate());
-                            }
-                        }
-                        holder.getSurface().setFrameRate(best, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
-                    } catch (RuntimeException e) {
-                        // No display or no surface right now. The next change asks again.
-                    }
                 }
             });
     }

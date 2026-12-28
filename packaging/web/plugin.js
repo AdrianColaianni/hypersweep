@@ -6,6 +6,18 @@
     // The text that hs_read found, until hs_take hands it over.
     var held = new Uint8Array(0);
     var timer = 0;
+    // The browser's news of the battery, if it gives any.
+    var battery = null;
+
+    // miniquad asks for WebGL with the defaults. Those smooth every edge by drawing each pixel four
+    // times, keep a depth buffer, and mix the canvas with the page behind it. The game smooths its
+    // own edges and needs none of that, and a laptop with two GPUs can use the small one.
+    var get_context = canvas.getContext;
+    canvas.getContext = function (kind) {
+        return get_context.call(canvas, kind, {
+            alpha: false, antialias: false, depth: false, stencil: false, powerPreference: "low-power",
+        });
+    };
 
     function bytes(ptr, len) {
         return new Uint8Array(wasm_memory.buffer, ptr, len);
@@ -19,7 +31,7 @@
     miniquad_add_plugin({
         name: "hypersweep",
         // Must match hypersweep_crate_version in src/plat.rs.
-        version: 1,
+        version: 2,
 
         register_plugin: function (imports) {
             var env = imports.env;
@@ -63,6 +75,10 @@
                 return window.matchMedia("(pointer: coarse)").matches ? 1 : 0;
             };
 
+            env.hs_battery = function () {
+                return (battery ? !battery.charging : env.hs_coarse()) ? 1 : 0;
+            };
+
             env.hs_buzz = function () {
                 if (navigator.vibrate) {
                     navigator.vibrate(15);
@@ -82,6 +98,18 @@
                     e.preventDefault();
                 }
             });
+            // The game stops when the page loses the focus and sleeps, so tell it to look.
+            ["focus", "blur"].forEach(function (name) {
+                window.addEventListener(name, function () {
+                    // Before the game runs there is nothing to draw.
+                    if (window.blocking_event_loop) {
+                        importObject.env.sapp_schedule_update();
+                    }
+                });
+            });
+            if (navigator.getBattery) {
+                navigator.getBattery().then(function (b) { battery = b; }, function () {});
+            }
             // A drag that leaves the page still ends when the button comes up.
             canvas.addEventListener("pointerdown", function (e) {
                 canvas.setPointerCapture(e.pointerId);

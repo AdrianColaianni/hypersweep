@@ -1,6 +1,7 @@
 //! Game rules for minesweeper on a 4D grid. No drawing code lives here.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
 /// Board shape plus a ready-made neighbour table.
@@ -118,6 +119,14 @@ pub struct Board {
     /// A number with all its mines flagged opens its other neighbours, as a blank cell does, when
     /// it opens or when a cell beside it does.
     pub cascade: bool,
+    /// A number that no other board has had. It changes each time a cell or the status does, so that
+    /// the picture of the board needs drawing anew only then.
+    pub edition: u64,
+}
+
+fn new_edition() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Relaxed) + 1
 }
 
 pub fn counts(grid: &Grid, mine: &[bool]) -> Vec<u8> {
@@ -143,6 +152,7 @@ impl Board {
             flags: 0,
             exploded: None,
             cascade: false,
+            edition: new_edition(),
         }
     }
 
@@ -156,6 +166,7 @@ impl Board {
             b.flag_adj[i] = grid.nbrs(i).iter().filter(|&&j| state[j as usize] == FLAGGED).count() as u8;
         }
         b.state = state;
+        b.edition = new_edition();
         b.recount_hidden();
         if b.revealed > 0 {
             b.status = Status::Playing;
@@ -168,6 +179,7 @@ impl Board {
         self.mines = mine.iter().filter(|&&m| m).count();
         self.mine = mine;
         self.placed = true;
+        self.edition = new_edition();
     }
 
     /// Hide every cell again but keep the mines.
@@ -175,6 +187,7 @@ impl Board {
         self.state.fill(HIDDEN);
         self.flag_adj.fill(0);
         self.recount_hidden();
+        self.edition = new_edition();
         self.status = Status::Ready;
         self.revealed = 0;
         self.flags = 0;
@@ -205,6 +218,7 @@ impl Board {
             self.mine.fill(false);
             self.count.fill(0);
         }
+        self.edition = new_edition();
         self.state = s.state;
         self.flag_adj = s.flag_adj;
         self.status = s.status;
@@ -221,6 +235,7 @@ impl Board {
     }
 
     fn set_flag(&mut self, i: usize, on: bool) {
+        self.edition = new_edition();
         let grid = self.grid.clone();
         if on && self.state[i] == HIDDEN {
             self.state[i] = FLAGGED;
@@ -273,6 +288,7 @@ impl Board {
         if self.over() || !self.placed || self.state[i] != HIDDEN {
             return false;
         }
+        self.edition = new_edition();
         self.status = Status::Playing;
         if self.mine[i] {
             self.exploded = Some(i);

@@ -1,17 +1,26 @@
 mod board;
+mod gfx;
 mod plat;
 mod solver;
 mod theme;
+mod wake;
 mod xmas;
 
 use board::*;
-use macroquad::prelude::*;
+use gfx::{draw_arc, draw_circle, draw_circle_lines, draw_line, draw_number, draw_rectangle, draw_rectangle_lines, draw_triangle, number_width, Layer};
+use macroquad::miniquad;
+use macroquad::prelude::{
+    get_fps, get_keys_down, get_keys_pressed, get_keys_released, get_screen_data, get_time, is_key_down, is_key_pressed, is_mouse_button_down,
+    is_mouse_button_pressed, is_mouse_button_released, mouse_position, mouse_wheel, next_frame, request_new_screen_size, screen_dpi_scale, screen_height,
+    screen_width, set_fullscreen, touches, vec2, Color, Conf, KeyCode, MouseButton, Rect, TouchPhase, Vec2,
+};
 use solver::{deduce, generate, Generated};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use theme::{pal, rgb};
+use wake::FocusWatch;
 
 fn alpha(c: Color, a: f32) -> Color {
     Color { a, ..c }
@@ -333,82 +342,68 @@ fn fmt_time(t: f64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-/// The font of the numbers on the board, in a fixed set of sizes.
-///
-/// macroquad keeps each glyph it draws, at each size, in one texture that only grows, and each new
-/// glyph sends the whole texture to the GPU again. A zoom passes through hundreds of sizes, so with
-/// a glyph for each the frames would stall, and more the longer the game runs. So every glyph here
-/// is made ahead of time, and a size in between is drawn from the next one up, scaled down.
-struct Digits {
-    font: Font,
-    /// Font sizes that are ready, smallest first.
-    sizes: Vec<u16>,
-    /// The screen scale and the largest size `sizes` was made for.
-    made_for: (f32, f32),
+/// What the board's picture depends on, apart from where the board lies. The GPU keeps the picture
+/// until this changes.
+#[derive(Clone, PartialEq)]
+struct BoardKey {
+    edition: u64,
+    focus: Option<usize>,
+    pins: (Option<usize>, Option<usize>),
+    /// The size of a cell and the scale of the screen.
+    zoom: f32,
+    s: f32,
+    /// The size of the screen, and the edges of the bars.
+    view: [f32; 4],
+    flip: bool,
+    xmas: bool,
+    delta: bool,
+    /// Shift fades every cell the cursor does not touch.
+    fade_rest: bool,
+    /// The cell under a held button, and the number whose neighbours it will open.
+    held: (Option<usize>, Option<usize>),
+    /// Cells are still opening, so each frame differs.
+    opening: bool,
 }
 
-impl Digits {
-    /// Glyphs up to this many pixels have every size, for scaling blurs small text.
-    const EXACT: f32 = 40.0;
-    /// The largest glyph in pixels. Bigger numbers are scaled up, so the texture fits any GPU.
-    const MOST: f32 = 256.0;
-
-    fn new(font: Font) -> Digits {
-        Digits { font, sizes: vec![], made_for: (0.0, 0.0) }
-    }
-
-    /// The sizes for numbers up to `top`, on a screen with `dpi` pixels to the unit.
-    fn ladder(dpi: f32, top: f32) -> Vec<u16> {
-        let top = top.min(Self::MOST / dpi);
-        let mut sizes = vec![1u16];
-        while let Some(&k) = sizes.last().filter(|&&k| (k as f32) < top) {
-            let next = if k as f32 * dpi < Self::EXACT { k + 1 } else { (k as f32 * 1.1).ceil() as u16 };
-            sizes.push(next);
-        }
-        sizes
-    }
-
-    /// Makes the glyphs for numbers up to `top`. Cheap once they are there. Call it before the
-    /// frame draws any number, since it may replace the texture.
-    fn prepare(&mut self, top: f32) {
-        let dpi = screen_dpi_scale();
-        if self.made_for.0 == dpi && self.made_for.1 >= top {
-            return;
-        }
-        self.made_for = (dpi, top);
-        self.sizes = Self::ladder(dpi, top);
-        // Largest first: the texture then reaches its full size with little in it to move.
-        for &k in self.sizes.iter().rev() {
-            // The same rounding as macroquad's own.
-            self.font.populate_font_cache(&['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '-'], (k as f32 * dpi).ceil() as u16);
-        }
-    }
-
-    /// The size to draw from, and the scale that brings it to `size`.
-    fn pick(sizes: &[u16], size: f32) -> (u16, f32) {
-        let size = size.round().max(1.0);
-        let k = sizes[sizes.partition_point(|&k| (k as f32) < size).min(sizes.len() - 1)];
-        (k, size / k as f32)
-    }
-
-    fn width(&self, t: &str, size: f32) -> f32 {
-        let (k, scale) = Self::pick(&self.sizes, size);
-        measure_text(t, Some(&self.font), k, scale).width
-    }
-
-    fn draw(&self, t: &str, x: f32, y: f32, size: f32, color: Color) {
-        let (font_size, font_scale) = Self::pick(&self.sizes, size);
-        draw_text_ex(t, x.round(), y.round(), TextParams { font: Some(&self.font), font_size, font_scale, color, ..Default::default() });
-    }
+/// What a frame looks at to tell whether anything but the snow and the dots has changed.
+#[derive(Clone, Copy, PartialEq)]
+struct Seen {
+    size: Vec2,
+    dpi: f32,
+    density: f32,
+    inset: [f32; 4],
+    focused: bool,
 }
 
 struct App {
-    font: Font,
-    digits: Digits,
     /// What the Christmas theme draws: snow, snow caps and lights.
     decor: xmas::Decor,
-    /// True if the last frame drew a dot that moves: see `idle_frame`.
+    /// The dots on numbers that are ready to open their neighbours, as they lay when the board was drawn.
+    dots: Vec<Vec2>,
+    /// The dots move.
     dots_live: bool,
+    /// How far through its swelling and shrinking each dot is, from 0 to 1.
+    beat: f64,
+    /// The time by which the snow falls and the lights glow. It stops when they rest.
+    snow_t: f64,
+    /// What the picture of the board shows, and where the board lay then.
+    drawn: Option<BoardKey>,
+    drawn_at: Vec2,
+    /// How far the board may move from there before a part that was not drawn comes into view.
+    reach: f32,
+    /// Where the string of lights hangs: its two ends and its height.
+    lights: (f32, f32, f32),
+    seen: Seen,
+    /// Nothing changes without input but the snow, the dots and the clock.
+    calm: bool,
+    /// Something changed too late in the last frame to be drawn in it.
+    late: bool,
+    /// When the player last did anything.
+    active_at: f64,
+    /// When a key or a button last went down or came up.
+    event_at: f64,
+    /// A phone's screen has been asked for its fastest refresh.
+    fast: bool,
     /// Desktop: what tells whether the window has the keyboard focus.
     focus_watch: FocusWatch,
     /// Desktop: the focus is elsewhere and a game is in progress, so its clock is stopped and its board is hidden.
@@ -420,11 +415,11 @@ struct App {
     paused_at: f64,
     /// A test run shows the game as if the focus were elsewhere.
     force_away: bool,
-    /// Seconds added to the clock that moves the snow. Tests set it to look at another moment.
-    clock: f64,
     set: Settings,
     board: Board,
     seed: u64,
+    /// Tests set the seed of every board.
+    fixed_seed: Option<u64>,
     gen: Option<(mpsc::Receiver<Generated>, usize)>,
     /// None until mines are placed; then whether logic alone can clear the board.
     fair: Option<bool>,
@@ -476,6 +471,8 @@ struct App {
     nums: Vec<String>,
     quit: bool,
     frame_ms: f32,
+    /// The part of it in which the picture went to the GPU.
+    send_ms: f32,
     show_perf: bool,
 
     /// Phone controls and layout: tap to flag, hold to open.
@@ -515,26 +512,37 @@ struct App {
 }
 
 impl App {
-    fn new(font: Font, digits: Font) -> App {
+    fn new() -> App {
         let set = Settings::load();
         theme::set_xmas(set.xmas.unwrap_or_else(theme::december));
         let grid = Arc::new(Grid::new(set.dims));
         let n = grid.n;
         let custom = (set.dims, set.mines);
         let mut app = App {
-            font,
-            digits: Digits::new(digits),
             board: Board::new(grid, set.mines),
             set,
             seed: 0,
+            fixed_seed: None,
             decor: xmas::Decor::new(),
+            dots: vec![],
             dots_live: false,
+            beat: 0.0,
+            snow_t: get_time(),
+            drawn: None,
+            drawn_at: Vec2::ZERO,
+            reach: 0.0,
+            lights: (0.0, 0.0, 0.0),
+            seen: Seen { size: Vec2::ZERO, dpi: 0.0, density: 0.0, inset: [0.0; 4], focused: true },
+            calm: false,
+            late: false,
+            active_at: get_time(),
+            event_at: 0.0,
+            fast: true,
             focus_watch: FocusWatch::new(),
             paused: false,
             mute: false,
             paused_at: 0.0,
             force_away: false,
-            clock: 0.0,
             gen: None,
             fair: None,
             undo: vec![],
@@ -573,6 +581,7 @@ impl App {
             nums: (0..=80).map(|i| i.to_string()).collect(),
             quit: false,
             frame_ms: 0.0,
+            send_ms: 0.0,
             show_perf: false,
             touch: plat::fingers() || std::env::args().any(|a| a == "--touch") || std::env::var_os("HYPERSWEEP_TOUCH").is_some(),
             density: 1.0,
@@ -856,7 +865,7 @@ impl App {
             let grid = self.board.grid.clone();
             let (mines, fair) = (self.board.mines, self.set.fair);
             // The time of day in nanoseconds. A browser's clock steps a millisecond at a time.
-            self.seed = (miniquad::date::now() * 1e9) as u64;
+            self.seed = self.fixed_seed.unwrap_or((miniquad::date::now() * 1e9) as u64);
             let seed = self.seed;
             plat::spawn(move || {
                 let _ = tx.send(generate(&grid, mines, i, seed, fair, Duration::from_millis(1200)));
@@ -909,8 +918,9 @@ impl App {
         }
     }
 
-    fn poll_gen(&mut self) {
-        let Some((rx, first)) = &self.gen else { return };
+    /// Takes the new board once it is made. True while there is still one to wait for.
+    fn poll_gen(&mut self) -> bool {
+        let Some((rx, first)) = &self.gen else { return false };
         let first = *first;
         match rx.try_recv() {
             Ok(g) => {
@@ -932,6 +942,7 @@ impl App {
             Err(mpsc::TryRecvError::Disconnected) => self.gen = None,
             Err(_) => {}
         }
+        self.gen.is_some()
     }
 
     fn undo(&mut self) {
@@ -1202,7 +1213,7 @@ impl App {
         let d = self.turn(self.board.grid.dims);
         let c = self.turn(self.board.grid.coords(i));
         let (col, row) = if self.flip { (c[3], c[2]) } else { (c[2], c[3]) };
-        self.off
+        self.off.round()
             + vec2(
                 col as f32 * (d[0] as f32 + GAP) + c[0] as f32,
                 row as f32 * (d[1] as f32 + GAP) + c[1] as f32,
@@ -1698,16 +1709,11 @@ impl App {
     // ---------- drawing ----------
 
     fn text(&self, t: &str, x: f32, y: f32, size: f32, c: Color) {
-        draw_text_ex(
-            t,
-            x.round(),
-            y.round(),
-            TextParams { font: Some(&self.font), font_size: size.round().max(1.0) as u16, color: c, ..Default::default() },
-        );
+        gfx::draw_text(t, x, y, size, c);
     }
 
     fn tw(&self, t: &str, size: f32) -> f32 {
-        measure_text(t, Some(&self.font), size.round().max(1.0) as u16, 1.0).width
+        gfx::text_width(t, size)
     }
 
     /// Text centred on a point.
@@ -1860,8 +1866,56 @@ impl App {
         }
     }
 
+    /// Brings the picture of the board up to date, if it must change.
     fn draw_board(&mut self) {
+        let now = get_time() as f32;
+        // A held left button shows what the click will open.
+        let held = self.press.as_ref().filter(|p| p.button == MouseButton::Left && !p.drag).and_then(|p| p.cell);
+        let held = held.filter(|&c| self.focus == Some(c) && !self.board.over());
+        let held = if self.touch {
+            (self.resting().filter(|r| r.1 == Hold::Open).map(|r| r.0), None)
+        } else {
+            (held, held.filter(|&c| self.board.can_chord(c)))
+        };
+        let shift = is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
+        let key = BoardKey {
+            edition: self.board.edition,
+            focus: self.focus,
+            pins: (self.pin, self.pin2),
+            zoom: self.zoom,
+            s: self.s,
+            view: [screen_width(), screen_height(), self.top_h(), self.bot_h()],
+            flip: self.flip,
+            xmas: theme::xmas(),
+            delta: self.set.delta,
+            fade_rest: self.focus.is_some() && shift,
+            held,
+            opening: now < self.anim_until,
+        };
+        let moved = (self.off.round() - self.drawn_at).abs().max_element();
+        if !key.opening && self.drawn.as_ref() == Some(&key) && moved <= self.reach {
+            return;
+        }
+        // A board that is not being zoomed may be dragged next, so draw some of what is out of view.
+        let still = !key.opening && self.drawn.as_ref().is_some_and(|d| d.zoom == key.zoom);
+        gfx::begin(Layer::Board);
+        self.build_board(&key, if still { (160.0 * self.s).round() } else { 0.0 }, now);
+        self.drawn = Some(key);
+        self.drawn_at = self.off.round();
+    }
+
+    /// The cell a finger rests on, what the finger will do to it when the hold time runs out, and
+    /// when it came down.
+    fn resting(&self) -> Option<(usize, Hold, f64)> {
+        let f = self.finger.as_ref().filter(|f| f.board && !f.drag && !f.fired)?;
+        let c = f.cell?;
+        Some((c, self.hold_kind(c)?, f.t0))
+    }
+
+    /// Draws the board, and what lies up to `more` pixels out of view.
+    fn build_board(&mut self, key: &BoardKey, more: f32, now: f32) {
         let g = self.board.grid.clone();
+        let off = self.off.round();
         let turned = self.turned();
         // Sides as they lie on the screen.
         let [dx, dy, dz, dw] = self.turn(g.dims);
@@ -1898,14 +1952,15 @@ impl App {
             }
             self.pin_for = (self.pin, self.pin2);
         }
-        // Shift fades every cell the cursor does not touch.
-        let fade_rest = self.focus.is_some() && (is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift));
         let b = &self.board;
+        let (p, delta) = (pal(), self.set.delta);
         let zm = self.zoom;
         let s = self.s;
-        let now = get_time() as f32;
-        let (top, bot) = (self.top_h(), screen_height() - self.bot_h());
-        let sw = screen_width();
+        let [sw, sh, top, bot] = key.view;
+        let (left, right, top, bot) = (-more, sw + more, top - more, sh - bot + more);
+        // Set when any part of the board is left out.
+        let mut cut = false;
+        self.dots.clear();
         let pad = (zm * 0.045).clamp(0.5, 2.0 * s).min(zm * 0.2);
         let side = zm - 2.0 * pad;
         let fsize = zm * NUM_SIZE;
@@ -1913,46 +1968,30 @@ impl App {
         let fc = self.focus.map(|f| self.turn(g.coords(f)));
         let lost = b.status == Status::Lost;
         let won = b.status == Status::Won;
-        // A held left button shows what the click will open.
-        let held = self.press.as_ref().filter(|p| p.button == MouseButton::Left && !p.drag).and_then(|p| p.cell);
-        let held = held.filter(|&c| self.focus == Some(c) && !b.over());
-        let mut held_num = held.filter(|&c| b.can_chord(c));
-        // A finger that rests on a cell: what it will do when the hold time runs out.
-        let resting = self.finger.as_ref().filter(|f| f.board && !f.drag && !f.fired);
-        let resting = resting.and_then(|f| f.cell.and_then(|c| self.hold_kind(c).map(|k| (c, k, f.t0))));
-        let held = if self.touch {
-            held_num = None;
-            resting.filter(|r| r.1 == Hold::Open).map(|r| r.0)
-        } else {
-            held
-        };
+        let ((held, held_num), fade_rest) = (key.held, key.fade_rest);
         let label = 13.0 * s;
-        // The dot on a number that is ready to open its neighbours swells and shrinks, and a ring of
-        // light spreads from it each time it is at its largest. A game that is over has no such move.
-        let live = self.set.anim && !b.over();
-        let beat = if live { (get_time() / DOT_BEAT).fract() as f32 } else { 0.25 };
-        let swell = 0.5 - 0.5 * (beat * std::f32::consts::TAU).cos();
-        let dot_r = (zm * (0.13 + 0.07 * swell)).max(2.5);
-        let dot_col = mix(pal().dot, pal().text, 0.3 * swell);
-        let spread = (beat + 0.5).fract();
-        // The ring stays inside its cell, and a small cell has no room for one.
-        let ring = (live && zm >= 12.0).then(|| (zm * (0.17 + 0.25 * (1.0 - (1.0 - spread).powi(2))), alpha(pal().dot, 0.6 * (1.0 - spread).powi(2))));
-        let mut dots = false;
-        let festive = theme::xmas();
-        // Numbers go in a second pass. Mixing them with the cell squares would switch
-        // texture on every cell, and each switch costs a GPU draw call.
-        let mut texts: Vec<(i32, f32, f32, f32, Color)> = vec![];
+        let festive = key.xmas;
+        // The width of each number at this size, measured once.
+        let mut wid = [f32::NAN; 81];
+        let mut number = |v: usize, cx: f32, cy: f32, c: Color| {
+            if wid[v].is_nan() {
+                wid[v] = number_width(&self.nums[v], fsize);
+            }
+            draw_number(&self.nums[v], cx - wid[v] / 2.0, cy + fsize * 0.36, fsize, c);
+        };
 
         let flip = self.flip;
         for w in 0..dw {
             for z in 0..dz {
                 let (col, row) = if flip { (w, z) } else { (z, w) };
-                let oy = self.off.y + row as f32 * (dy as f32 + GAP) * zm;
+                let oy = off.y + row as f32 * (dy as f32 + GAP) * zm;
                 if oy > bot || oy + dy as f32 * zm < top {
+                    cut = true;
                     continue;
                 }
-                let ox = self.off.x + col as f32 * (dx as f32 + GAP) * zm;
-                if ox > sw || ox + dx as f32 * zm < 0.0 {
+                let ox = off.x + col as f32 * (dx as f32 + GAP) * zm;
+                if ox > right || ox + dx as f32 * zm < left {
+                    cut = true;
                     continue;
                 }
                 let near = fc.map_or(false, |c| c[2].abs_diff(z) <= 1 && c[3].abs_diff(w) <= 1);
@@ -1962,12 +2001,13 @@ impl App {
                     oy - fr,
                     dx as f32 * zm + 2.0 * fr,
                     dy as f32 * zm + 2.0 * fr,
-                    pal().frame,
+                    p.frame,
                 );
-                let x0 = ((-ox / zm).floor().max(0.0)) as usize;
-                let x1 = (((sw - ox) / zm).ceil().max(0.0) as usize).min(dx);
+                let x0 = (((left - ox) / zm).floor().max(0.0)) as usize;
+                let x1 = (((right - ox) / zm).ceil().max(0.0) as usize).min(dx);
                 let y0 = (((top - oy) / zm).floor().max(0.0)) as usize;
                 let y1 = (((bot - oy) / zm).ceil().max(0.0) as usize).min(dy);
+                cut |= x0 > 0 || x1 < dx || y0 > 0 || y1 < dy;
                 for y in y0..y1 {
                     let py = (oy + y as f32 * zm).round();
                     // The first cell of this line, and the step from each cell to the next.
@@ -1990,28 +2030,28 @@ impl App {
                         }
                         let boom = lost && b.mine[i] && st != FLAGGED;
                         let col = if boom {
-                            if b.exploded == Some(i) { pal().red } else { pal().mine_cell }
+                            if b.exploded == Some(i) { p.red } else { p.mine_cell }
                         } else if open {
                             let c = match (hl, ph) {
-                                (_, 2) => pal().rev_pin2,
-                                (true, 1) => pal().rev_both,
-                                (true, _) => pal().rev_hl,
-                                (false, 1) => pal().rev_pin,
-                                _ => pal().rev,
+                                (_, 2) => p.rev_pin2,
+                                (true, 1) => p.rev_both,
+                                (true, _) => p.rev_hl,
+                                (false, 1) => p.rev_pin,
+                                _ => p.rev,
                             };
-                            if fade < 1.0 { mix(pal().hid, c, fade) } else { c }
+                            if fade < 1.0 { mix(p.hid, c, fade) } else { c }
                         } else if st == HIDDEN && (held == Some(i) || (held_num.is_some() && hl)) {
-                            pal().pressed
+                            p.pressed
                         } else {
                             match (hl, ph) {
-                                (_, 2) => pal().hid_pin2,
-                                (true, 1) => pal().hid_both,
-                                (true, _) => pal().hid_hl,
-                                (false, 1) => pal().hid_pin,
-                                _ => pal().hid,
+                                (_, 2) => p.hid_pin2,
+                                (true, 1) => p.hid_both,
+                                (true, _) => p.hid_hl,
+                                (false, 1) => p.hid_pin,
+                                _ => p.hid,
                             }
                         };
-                        let col = if fade_rest && !hl && self.focus != Some(i) { mix(col, pal().bg, 0.65) } else { col };
+                        let col = if fade_rest && !hl && self.focus != Some(i) { mix(col, p.bg, 0.65) } else { col };
                         draw_rectangle(px + pad, py + pad, side, side, col);
                         if boom {
                             self.draw_mine(px, py, zm);
@@ -2020,34 +2060,31 @@ impl App {
                             if won && festive {
                                 self.draw_tree(px, py, zm);
                             } else {
-                                self.draw_flag(px, py, zm, if won { pal().green } else { pal().red });
+                                self.draw_flag(px, py, zm, if won { p.green } else { p.red });
                             }
                             if wrong {
                                 let t = (zm * 0.1).max(1.5);
-                                draw_line(px + zm * 0.15, py + zm * 0.15, px + zm * 0.85, py + zm * 0.85, t, pal().gold);
-                                draw_line(px + zm * 0.15, py + zm * 0.85, px + zm * 0.85, py + zm * 0.15, t, pal().gold);
+                                draw_line(px + zm * 0.15, py + zm * 0.15, px + zm * 0.85, py + zm * 0.85, t, p.gold);
+                                draw_line(px + zm * 0.15, py + zm * 0.85, px + zm * 0.85, py + zm * 0.15, t, p.gold);
                             }
                         } else if open && draw_nums && b.count[i] > 0 && fade > 0.4 {
                             let n = b.count[i] as i32;
                             let (cx, cy) = (px + zm / 2.0, py + zm / 2.0);
                             if b.hid_adj[i] == 0 {
                                 // Nothing left to find here: fade it out.
-                                texts.push((n, cx, cy, fsize, alpha(num_col(n), 0.28)));
+                                number(n as usize, cx, cy, alpha(num_col(n), 0.28));
                             } else {
-                                let v = if self.set.delta { n - b.flag_adj[i] as i32 } else { n };
+                                let v = if delta { n - b.flag_adj[i] as i32 } else { n };
                                 if v == 0 {
                                     // All mines flagged: a click opens the rest.
-                                    if let Some((r, c)) = ring {
-                                        draw_circle(cx, cy, r, c);
-                                    }
-                                    draw_circle(cx, cy, dot_r, dot_col);
-                                    dots = true;
+                                    self.dots.push(vec2(cx, cy));
                                 } else if v < 0 {
-                                    texts.push((v, cx, cy, fsize * 0.9, pal().red));
+                                    let (t, size) = (v.to_string(), fsize * 0.9);
+                                    draw_number(&t, cx - number_width(&t, size) / 2.0, cy + size * 0.36, size, p.red);
                                 } else {
                                     let c = num_col(v);
-                                    let dim = !self.set.delta && b.flag_adj[i] as i32 == n;
-                                    texts.push((v, cx, cy, fsize, if dim { alpha(c, 0.45) } else { c }));
+                                    let dim = !delta && b.flag_adj[i] as i32 == n;
+                                    number(v as usize, cx, cy, if dim { alpha(c, 0.45) } else { c });
                                 }
                             }
                         }
@@ -2069,57 +2106,43 @@ impl App {
                         (xb - xa + 1) as f32 * zm + t,
                         (yb - ya + 1) as f32 * zm + t,
                         t * 2.0,
-                        pal().block,
+                        p.block,
                     );
                 }
             }
         }
-        self.dots_live = dots && live;
         // Axis labels. They stay beside the board, so they leave the view when it is scrolled.
         let (wpx, hpx) = (dx as f32 * zm, dy as f32 * zm);
         // Name, count and axis of the slices that run across and down.
         let (across, down) = if flip { (('w', dw, 3), ('z', dz, 2)) } else { (('z', dz, 2), ('w', dw, 3)) };
         let labels = !self.flat();
         if labels && wpx > 30.0 * s {
-            let ly = self.off.y - label - if festive { 3.0 * s } else { 0.0 };
+            let ly = off.y - label - if festive { 3.0 * s } else { 0.0 };
             for z in 0..across.1 {
-                let cx = self.off.x + z as f32 * (dx as f32 + GAP) * zm + wpx / 2.0;
-                if cx < 0.0 || cx > sw {
+                let cx = off.x + z as f32 * (dx as f32 + GAP) * zm + wpx / 2.0;
+                if cx < left || cx > right {
+                    cut = true;
                     continue;
                 }
                 let t = format!("{}{}", across.0, z + 1);
                 let near = fc.map_or(false, |c| c[across.2].abs_diff(z) <= 1);
-                self.ctext(&t, cx, ly, label, if near { pal().text } else { pal().dim });
+                self.ctext(&t, cx, ly, label, if near { p.text } else { p.dim });
             }
         }
         if labels && hpx > 16.0 * s {
             for w in 0..down.1 {
-                let cy = self.off.y + w as f32 * (dy as f32 + GAP) * zm + hpx / 2.0;
+                let cy = off.y + w as f32 * (dy as f32 + GAP) * zm + hpx / 2.0;
                 if cy < top || cy > bot {
+                    cut = true;
                     continue;
                 }
                 let t = format!("{}{}", down.0, w + 1);
                 let tw = self.tw(&t, label);
-                let lx = self.off.x - tw - 10.0 * s;
+                let lx = off.x - tw - 10.0 * s;
                 let near = fc.map_or(false, |c| c[down.2].abs_diff(w) <= 1);
-                self.text(&t, lx, cy + label * 0.36, label, if near { pal().text } else { pal().dim });
+                self.text(&t, lx, cy + label * 0.36, label, if near { p.text } else { p.dim });
             }
         }
-        // Text widths for this frame's font size, measured once per number.
-        let mut wid = [f32::NAN; 81];
-        for (v, cx, cy, size, c) in texts {
-            if v < 0 {
-                let t = v.to_string();
-                self.digits.draw(&t, cx - self.digits.width(&t, size) / 2.0, cy + size * 0.36, size, c);
-            } else {
-                let (t, wd) = (&self.nums[v as usize], &mut wid[v as usize]);
-                if wd.is_nan() {
-                    *wd = self.digits.width(t, size);
-                }
-                self.digits.draw(t, cx - *wd / 2.0, cy + size * 0.36, size, c);
-            }
-        }
-
         let line = (2.0 * s).max(zm * 0.08) * 2.0;
         if let Some(f) = self.pin {
             let p = self.cell_pos(f).round();
@@ -2133,6 +2156,13 @@ impl App {
             let p = self.cell_pos(f).round();
             draw_rectangle_lines(p.x, p.y, zm, zm, line, pal().gold);
         }
+        self.reach = if cut { more } else { f32::INFINITY };
+    }
+
+    /// Draws the hint, and the ring round a held finger.
+    fn draw_over(&self) {
+        let (zm, s, now) = (self.zoom, self.s, get_time() as f32);
+        let line = (2.0 * s).max(zm * 0.08) * 2.0;
         if let Some((i, kind, why)) = self.hint {
             let p = self.cell_pos(i).round();
             let c = match kind {
@@ -2155,7 +2185,7 @@ impl App {
             }
         }
         // A ring that fills as the hold time runs. It is wider than a fingertip, so it shows.
-        if let Some((c, kind, t0)) = resting {
+        if let Some((c, kind, t0)) = self.resting() {
             let t = ((get_time() - t0) as f32 / self.set.hold).min(1.0);
             if t > 0.25 {
                 let p = self.cell_pos(c) + Vec2::splat(zm / 2.0);
@@ -2167,17 +2197,69 @@ impl App {
         }
     }
 
-    /// What stands where the board was while the game is paused. The clock is stopped, so the
-    /// player must not be able to go on thinking about the cells.
-    fn draw_cover(&self, t: f64) {
-        let s = self.s;
-        let (top, bot) = (self.top_h() + self.decor_h().0, screen_height() - self.bot_h());
-        let (cx, cy) = ((screen_width() + self.inset[0] - self.inset[2]) / 2.0, (top + bot) / 2.0);
-        if theme::xmas() {
+    /// The dot on a number that is ready to open its neighbours swells and shrinks, and a ring of
+    /// light spreads from it each time it is at its largest. A game that is over has no such move.
+    fn draw_dots(&self) {
+        let zm = self.zoom;
+        let live = self.set.anim && !self.board.over();
+        let beat = if live { self.beat as f32 } else { 0.25 };
+        let swell = 0.5 - 0.5 * (beat * std::f32::consts::TAU).cos();
+        let r = (zm * (0.13 + 0.07 * swell)).max(2.5);
+        let col = mix(pal().dot, pal().text, 0.3 * swell);
+        let spread = (beat + 0.5).fract();
+        // The ring stays inside its cell, and a small cell has no room for one.
+        let ring = (live && zm >= 12.0).then(|| (zm * (0.17 + 0.25 * (1.0 - (1.0 - spread).powi(2))), alpha(pal().dot, 0.6 * (1.0 - spread).powi(2))));
+        let slide = self.off.round() - self.drawn_at;
+        let (sw, sh) = (screen_width(), screen_height());
+        for p in self.dots.iter().map(|&p| p + slide) {
+            if p.x < -zm || p.y < -zm || p.x > sw + zm || p.y > sh + zm {
+                continue;
+            }
+            if let Some((r, c)) = ring {
+                draw_circle(p.x, p.y, r, c);
+            }
+            draw_circle(p.x, p.y, r, col);
+        }
+    }
+
+    /// Draws the layers that move by themselves.
+    fn draw_moving(&self) {
+        let (s, t, festive) = (self.s, self.snow_t, theme::xmas());
+        gfx::begin(Layer::Dots);
+        if !self.paused {
+            self.draw_dots();
+        } else if festive {
+            let (cx, cy) = self.cover_mid();
             self.decor.flake(cx, cy - 66.0 * s, 84.0 * s, (t * 0.12).rem_euclid(std::f64::consts::TAU) as f32, 0.55);
         }
+        for layer in [Layer::SnowFar, Layer::SnowNear, Layer::Lights] {
+            gfx::begin(layer);
+            if !festive {
+                continue;
+            }
+            // With no board on show, no flake has numbers to keep clear of.
+            let wd = if self.paused { Vec2::ZERO } else { self.world() * self.zoom };
+            let board = if self.paused { Rect::new(0.0, 0.0, 0.0, 0.0) } else { Rect::new(self.off.x, self.off.y, wd.x, wd.y) };
+            if layer == Layer::Lights {
+                let (x0, x1, y) = self.lights;
+                self.decor.bulbs(x0, x1, y, s, t, pal().bar);
+            } else {
+                self.decor.snow(layer == Layer::SnowNear, t, s, board);
+            }
+        }
+    }
+
+    /// What stands where the board was while the game is paused. The clock is stopped, so the
+    /// player must not be able to go on thinking about the cells.
+    fn draw_cover(&self) {
+        let (s, (cx, cy)) = (self.s, self.cover_mid());
         self.ctext("Paused", cx, cy, 30.0 * s, pal().text);
         self.ctext("Resumes when this window has focus", cx, cy + 32.0 * s, 14.0 * s, pal().dim);
+    }
+
+    fn cover_mid(&self) -> (f32, f32) {
+        let (top, bot) = (self.top_h() + self.decor_h().0, screen_height() - self.bot_h());
+        ((screen_width() + self.inset[0] - self.inset[2]) / 2.0, (top + bot) / 2.0)
     }
 
     /// The boards of the menu: progressive mode on 4D and on 2D, then the presets. Each has a name,
@@ -2344,12 +2426,15 @@ impl App {
         let (rail, rest) = if self.set.rail_left { ((0.0, self.left()), (self.left(), sw)) } else { ((self.right(), sw), (0.0, self.right())) };
         let x0 = if self.set.rail_left { il } else { rail.0 };
         // The system draws its own bars over the top and bottom edges.
+        gfx::begin(Layer::Plates);
         draw_rectangle(rest.0, 0.0, rest.1 - rest.0, it, pal().bar);
         draw_rectangle(rest.0, sh - bh, rest.1 - rest.0, bh, pal().bar);
         if theme::xmas() {
-            self.decor.lights(rest.0, rest.1, it, s, get_time() + self.clock, pal().bar);
+            self.lights = (rest.0, rest.1, it);
+            self.decor.wire(rest.0, rest.1, it, s);
             self.decor.drift(rest.0, rest.1, sh - bh + 0.5, s);
         }
+        gfx::begin(Layer::Bars);
         draw_rectangle(rail.0, 0.0, rail.1 - rail.0, sh, pal().bar);
         let (x, w) = (x0 + 8.0 * s, (RAIL_W - 16.0) * s);
         let (lost, won) = (self.board.status == Status::Lost, self.board.status == Status::Won);
@@ -2420,14 +2505,15 @@ impl App {
         let (sw, sh, th, bh) = (screen_width(), screen_height(), self.top_h(), self.bot_h());
         let [il, it, ir, ib] = if self.touch { self.inset } else { [0.0; 4] };
         let (touch, narrow) = (self.touch, self.narrow());
+        gfx::begin(Layer::Plates);
         draw_rectangle(0.0, 0.0, sw, th, pal().bar);
         draw_rectangle(0.0, sh - bh, sw, bh, pal().bar);
-        let festive = theme::xmas();
-        if festive {
-            let t = get_time() + self.clock;
-            self.decor.lights(0.0, sw, th, s, t, pal().bar);
+        if theme::xmas() {
+            self.lights = (0.0, sw, th);
+            self.decor.wire(0.0, sw, th, s);
             self.decor.drift(0.0, sw, sh - bh + 0.5, s);
         }
+        gfx::begin(Layer::Bars);
         let (lost, won) = (self.board.status == Status::Lost, self.board.status == Status::Won);
 
         // Buttons. A narrow phone keeps the ones used most at the bottom, under the thumb.
@@ -3093,19 +3179,105 @@ impl App {
         }
     }
 
+    /// What this frame can tell of the world outside the game.
+    fn look(&mut self) -> Seen {
+        let (density, inset) = match self.touch {
+            // Test runs fix these; a phone reports them.
+            true if !self.fixed => (plat::density(), plat::insets()),
+            _ => (self.density, self.inset),
+        };
+        let focused = self.focus_watch.focused() && !self.force_away;
+        Seen { size: vec2(screen_width(), screen_height()), dpi: screen_dpi_scale(), density, inset, focused }
+    }
+
+    /// True while the clock of the game counts.
+    fn clock_runs(&self) -> bool {
+        self.board.status == Status::Playing && self.screen == Screen::Game && plat::foreground() && !self.paused
+    }
+
+    /// Moves the snow and the dots on, unless they rest.
+    fn move_show(&mut self, t0: f64, dt: f64) {
+        self.dots_live = !self.dots.is_empty() && !self.paused && self.set.anim && !self.board.over();
+        if self.ambience(t0).is_none() {
+            return;
+        }
+        // After a rest they go on from where they stood.
+        let dt = dt.clamp(0.0, 0.1);
+        self.snow_t += dt;
+        let next = self.beat + dt / DOT_BEAT;
+        self.beat = if t0 - self.active_at > DOT_REST && self.beat <= 0.5 && next >= 0.5 { 0.5 } else { next.fract() };
+    }
+
     fn frame(&mut self) {
         let t0 = get_time();
+        let seen = self.look();
+        let mouse_moved = Vec2::from(mouse_position()) != self.last_mouse;
+        // Something was pressed, turned or let go of.
+        let event = !get_keys_pressed().is_empty()
+            || !get_keys_released().is_empty()
+            || mouse_wheel().1 != 0.0
+            || MOUSE.into_iter().any(|b| is_mouse_button_pressed(b) || is_mouse_button_released(b))
+            || plat::touches_wait();
+        let input = event || mouse_moved || !get_keys_down().is_empty() || MOUSE.into_iter().any(is_mouse_button_down) || !touches().is_empty();
+        if input || seen != self.seen {
+            self.active_at = t0;
+        }
+        if event {
+            self.event_at = t0;
+        }
+        let dt = t0 - self.last_frame;
+        let second = self.clock_runs() && (self.elapsed + dt).floor() != self.elapsed.floor();
+        let msg_ends = self.last_frame < self.msg_until && t0 >= self.msg_until;
+        if self.calm && !input && seen == self.seen && !second && !msg_ends && !(self.mute && !self.paused) {
+            // Most frames of a game at rest: only the snow and the dots differ from the last.
+            if self.clock_runs() {
+                self.elapsed += dt.min(1.5);
+            }
+            self.last_frame = t0;
+            self.move_show(t0, dt);
+            self.draw_moving();
+            self.present(t0);
+            self.pace_screen(t0);
+            return;
+        }
+        // A click is worked out as the buttons are drawn, so the frame after it shows what it did.
+        self.late = event || seen != self.seen || self.gen.is_some() != self.poll_gen();
+        self.seen = seen;
+        (self.density, self.inset) = (seen.density, seen.inset);
+        self.update(t0, seen.focused);
+        self.draw(t0);
+        self.present(t0);
+        self.late |= self.tap.is_some();
+        self.calm = !self.late && !self.moving() && !self.hint_pulses();
+        self.pace_screen(t0);
+    }
+
+    /// Sends the picture to the GPU. `t0` is when the frame began.
+    fn present(&mut self, t0: f64) {
+        let t1 = get_time();
+        gfx::present(pal().bg, self.off.round() - self.drawn_at);
+        let t2 = get_time();
+        self.frame_ms += ((t2 - t0) as f32 * 1000.0 - self.frame_ms) * 0.05;
+        self.send_ms += ((t2 - t1) as f32 * 1000.0 - self.send_ms) * 0.05;
+    }
+
+    /// Lets a phone's screen slow down a moment after the last touch, and speeds it up on the next.
+    fn pace_screen(&mut self, now: f64) {
+        let fast = now - self.active_at < FAST_SCREEN || self.moving();
+        if fast != self.fast {
+            self.fast = fast;
+            plat::fast_screen(fast);
+        }
+    }
+
+    /// Input, and what moves the board.
+    fn update(&mut self, t0: f64, focused: bool) {
         let auto = if screen_dpi_scale() <= 1.0 && screen_height() > 1500.0 { 2.0 } else { 1.0 };
         // Never so big that the menu and help panels fall off the window.
         let room = (screen_width() / 700.0).min(screen_height() / 750.0);
         let mut s = (auto * self.set.scale).min(room).max(0.4);
         let size = vec2(screen_width(), screen_height());
         if self.touch {
-            // Test runs fix these; a phone reports them.
-            if !self.fixed {
-                self.density = plat::density();
-                self.inset = plat::insets();
-            }
             // Never so big that the short side holds less than 320 dp.
             let short = (size.x - self.inset[0] - self.inset[2]).min(size.y - self.inset[1] - self.inset[3]);
             // The size setting stops where it would stop doing anything.
@@ -3122,7 +3294,6 @@ impl App {
                 self.clamp_view();
             }
         }
-        self.digits.prepare(MAX_ZOOM * NUM_SIZE * self.s);
         // A phone that turns keeps the cell in the middle of the view there.
         let (lm, tm, aw, ah) = self.area();
         let mid = vec2(lm + aw / 2.0, self.top_h() + tm + ah / 2.0);
@@ -3134,7 +3305,6 @@ impl App {
         if self.auto_fit {
             self.fit();
         }
-        self.poll_gen();
         if self.screen != self.shown {
             self.shown = self.screen;
             self.scroll = 0.0;
@@ -3145,11 +3315,10 @@ impl App {
             }
         }
         // Desktop: a game in progress stops when the keyboard focus goes to another window.
-        let focused = self.focus_watch.focused() && !self.force_away;
         let paused = !plat::ANDROID && !focused && self.board.status == Status::Playing && self.screen == Screen::Game;
         let was_paused = std::mem::replace(&mut self.paused, paused);
-        let held = [MouseButton::Left, MouseButton::Right, MouseButton::Middle].into_iter().any(is_mouse_button_down);
-        if paused {
+        let held = MOUSE.into_iter().any(is_mouse_button_down);
+        if paused || was_paused {
             (self.mute, self.paused_at) = (true, t0);
         } else if self.mute && !held && t0 - self.paused_at > 0.2 {
             // A click made as the board comes back was aimed at the cover, so it does nothing either.
@@ -3189,31 +3358,32 @@ impl App {
         self.scroll = self.scroll.clamp(0.0, self.scroll_max);
         self.clamp_view();
         self.last_mouse = Vec2::from(mouse_position());
-        if self.board.status == Status::Playing && self.screen == Screen::Game && plat::foreground() && !paused && !was_paused {
+        if self.clock_runs() && !was_paused {
             // An idle game draws about once a second, so a long gap between frames is normal.
             // `get_frame_time` lags a frame behind, which would show each new second a frame late.
             self.elapsed += (t0 - self.last_frame).min(1.5);
         }
-        self.last_frame = t0;
+    }
 
-        clear_background(pal().bg);
-        let festive = theme::xmas();
-        let snow_t = t0 + self.clock;
-        let wd = self.world() * self.zoom;
-        // With no board on show, no flake has numbers to keep clear of.
-        let board = if paused { Rect::new(0.0, 0.0, 0.0, 0.0) } else { Rect::new(self.off.x, self.off.y, wd.x, wd.y) };
-        if festive {
+    /// Brings the layers of the picture up to date.
+    fn draw(&mut self, t0: f64) {
+        let dt = t0 - self.last_frame;
+        self.last_frame = t0;
+        gfx::begin(Layer::Sky);
+        if theme::xmas() {
             self.decor.sky();
-            self.decor.snow(false, snow_t, self.s, board);
         }
-        if paused {
-            self.dots_live = false;
-            self.draw_cover(snow_t);
+        if self.paused {
+            gfx::hide(Layer::Board);
+            self.drawn = None;
         } else {
             self.draw_board();
         }
-        if festive {
-            self.decor.snow(true, snow_t, self.s, board);
+        gfx::begin(Layer::Over);
+        if self.paused {
+            self.draw_cover();
+        } else {
+            self.draw_over();
         }
         // A press that opens a panel this frame must not also act inside it.
         let was = self.screen;
@@ -3224,286 +3394,90 @@ impl App {
             Screen::Help => self.draw_help(was == Screen::Help),
             Screen::Game => {}
         }
-        self.frame_ms = self.frame_ms * 0.95 + (get_time() - t0) as f32 * 1000.0 * 0.05;
+        self.move_show(t0, dt);
+        self.draw_moving();
     }
 
     /// Seconds from the start of one frame to the wake-up for the next while nothing moves but the
-    /// snow or the dots. None when neither shows: the game then sleeps until `next_wake`.
-    fn idle_frame(&self) -> Option<f64> {
-        if theme::xmas() {
-            Some(SNOW_FRAME)
-        } else if self.dots_live && self.screen == Screen::Game {
-            Some(DOT_FRAME)
-        } else {
-            None
+    /// snow or the dots. None when neither does: the game then sleeps until `next_wake`.
+    fn ambience(&self, now: f64) -> Option<f64> {
+        if self.screen != Screen::Game || !wake::visible() {
+            // A panel covers them, or other windows cover the game.
+            return None;
         }
+        let idle = now - self.active_at;
+        if theme::xmas() {
+            // Nobody may be there to see it, so the snow slows down and then rests until the next input.
+            let slow = idle > SNOW_SLOW || plat::on_battery();
+            (idle < SNOW_REST).then_some(if slow { CALM_FRAME } else { SNOW_FRAME })
+        } else {
+            (self.dots_live && (idle <= DOT_REST || self.beat != 0.5)).then_some(CALM_FRAME)
+        }
+    }
+
+    /// True while the picture changes in each frame with no input, the snow and the dots aside.
+    fn moving(&self) -> bool {
+        let now = get_time();
+        // A finger that may still open or pin a cell, with the ring that shows it.
+        let hold = self.finger.as_ref().is_some_and(|f| f.board && !f.drag && !f.fired && now - f.t0 < self.set.hold as f64 + 0.25);
+        // On a web page the board is made as the next frame begins.
+        self.gen.is_some() && plat::WEB
+            || (now as f32) < self.anim_until
+            || hold
+            || self.glide.is_some()
+            || self.fling != Vec2::ZERO
+            || !self.script.is_empty()
+    }
+
+    fn hint_pulses(&self) -> bool {
+        self.hint.is_some() && get_time() as f32 - self.hint_at < HINT_PULSE
     }
 
     /// Seconds until the picture next changes with no input. Zero means it is changing now.
     fn next_wake(&self) -> f64 {
-        let now = get_time();
-        let moving = self.gen.is_some()
-            || (now as f32) < self.anim_until
-            || (self.hint.is_some() && now as f32 - self.hint_at < HINT_PULSE)
-            || self.press.is_some()
-            || self.finger.is_some()
-            || self.pinch.is_some()
-            || self.glide.is_some()
-            || self.fling != Vec2::ZERO
-            || !get_keys_down().is_empty();
-        if moving {
+        if self.late || self.moving() {
             return 0.0;
         }
-        // Four times a second at least: the X server does not tell us when a covered window
-        // comes back into view, so this is what repaints it.
-        // A phone tells us when the game comes back into view, so it can sleep longer.
-        let mut t: f64 = if plat::ANDROID { 30.0 } else { 0.25 };
-        if self.board.status == Status::Playing && self.screen == Screen::Game {
+        let now = get_time();
+        // Where nothing tells the game that its window came back into view or lost the focus, it must
+        // look for itself. Elsewhere a frame now and then does no harm, should such news get lost.
+        let mut t: f64 = if wake::watched() { 30.0 } else { 0.25 };
+        if self.clock_runs() {
             t = t.min(1.0 - self.elapsed.fract());
-            if !plat::ANDROID {
-                // No frame is drawn for a change of focus, so look for one ten times a second:
-                // the clock then stops, or starts again, within a tenth of a second.
-                t = t.min(0.1);
-            }
+        }
+        if !wake::watched() && self.board.status == Status::Playing && self.screen == Screen::Game {
+            t = t.min(0.1);
         }
         if now < self.msg_until {
             t = t.min(self.msg_until - now);
         }
+        if self.gen.is_some() || self.hint_pulses() {
+            // Sixty looks a second do for both.
+            t = t.min(0.014);
+        }
+        if !get_keys_down().is_empty() {
+            // No frame is drawn when a key comes up. Those that repeat are due sooner.
+            let due = self.repeat.iter().filter(|(&k, _)| is_key_down(k)).map(|(_, &at)| at - now);
+            t = due.fold(t.min(1.0 / 30.0), f64::min).max(0.001);
+        }
+        if self.mute && !self.paused {
+            t = t.min(0.05);
+        }
+        if !plat::ANDROID && !plat::WEB && now - self.active_at < 0.3 {
+            // miniquad on X11 may read an event that came in during a frame and then sleep for one
+            // more before it draws: see `wake::spawn_waker`. More input is likely now, and none of
+            // it may wait, least of all the release that ends a click.
+            t = t.min(0.03);
+            if !get_keys_down().is_empty() && now - self.event_at < 0.3 {
+                // A key with Ctrl: were both let go before the next frame, it would do nothing.
+                return 0.0;
+            }
+        }
+        if plat::ANDROID && self.fast {
+            t = t.min((self.active_at + FAST_SCREEN - now).max(0.0));
+        }
         t + 0.002
     }
-}
-
-/// Tells whether the game's window has the keyboard focus. Only the desktop asks.
-///
-/// miniquad passes on X11's focus events, but those also come when the focus has not moved: a
-/// window manager that takes a key for itself, as dwm does for each of its shortcuts, grabs the
-/// keyboard, and X tells the window its focus is gone until the key is let go. The game must not
-/// pause for that. So while the events say the focus is here, this asks X which window has it and
-/// keeps the answer as the game's own window. Once an event says the focus is gone, it is gone only
-/// if X now names some other window, for a grab leaves the focus where it was.
-struct FocusWatch {
-    /// The id macroquad gave for hearing miniquad's events. None on a phone.
-    events: Option<usize>,
-    /// What the focus events say.
-    here: bool,
-    /// The window X named the last time the events said the focus was here, and the game's own
-    /// window: the one X named twice running. A lone answer may come just after the focus left.
-    last: Option<u64>,
-    own: Option<u64>,
-}
-
-impl miniquad::EventHandler for FocusWatch {
-    fn update(&mut self) {}
-    fn draw(&mut self) {}
-    fn window_minimized_event(&mut self) {
-        self.here = false;
-    }
-    fn window_restored_event(&mut self) {
-        self.here = true;
-    }
-}
-
-impl FocusWatch {
-    fn new() -> FocusWatch {
-        let events = (!plat::ANDROID).then(macroquad::input::utils::register_input_subscriber);
-        FocusWatch { events, here: true, last: None, own: None }
-    }
-
-    /// Call once a frame, from the thread that draws.
-    fn focused(&mut self) -> bool {
-        let Some(id) = self.events else { return true };
-        macroquad::input::utils::repeat_all_miniquad_input(self, id);
-        let now = x_focus();
-        if self.here {
-            if now.is_some() && now == self.last {
-                self.own = now;
-            }
-            self.last = now;
-            return true;
-        }
-        self.last = None;
-        self.own.is_some() && now == self.own
-    }
-}
-
-/// The window that has the keyboard focus, as X11 numbers it. None with no X11 to ask.
-#[cfg(target_os = "linux")]
-fn x_focus() -> Option<u64> {
-    use macroquad::miniquad::native::module::Module;
-    use std::ffi::{c_int, c_ulong, c_void};
-    type Dpy = *mut c_void;
-    type GetFocus = unsafe extern "C" fn(Dpy, *mut c_ulong, *mut c_int) -> c_int;
-    thread_local! {
-        // The game's own connection to the X server, and Xlib's call. Found on the first use.
-        static X: Option<(Dpy, GetFocus)> = unsafe {
-            (|| {
-                let x11 = Module::load("libX11.so.6").ok()?;
-                let gl = Module::load("libGL.so.1").ok()?;
-                let current: unsafe extern "C" fn() -> Dpy = gl.get_symbol("glXGetCurrentDisplay").ok()?;
-                let get: GetFocus = x11.get_symbol("XGetInputFocus").ok()?;
-                // The libraries stay loaded for the life of the game.
-                std::mem::forget((x11, gl));
-                let dpy = current();
-                (!dpy.is_null()).then_some((dpy, get))
-            })()
-        };
-    }
-    X.with(|x| {
-        let (dpy, get) = (*x)?;
-        let (mut win, mut revert): (c_ulong, c_int) = (0, 0);
-        unsafe { get(dpy, &mut win, &mut revert) };
-        Some(win as u64)
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn x_focus() -> Option<u64> {
-    None
-}
-
-/// Wakes the sleeping event loop the given number of seconds from now. A newer call replaces the wait.
-type Waker = Box<dyn Fn(f64)>;
-
-/// Frames the game loop has begun. The waker on X11 reads it to tell whether its wake-up drew one.
-static FRAMES: AtomicU32 = AtomicU32::new(0);
-/// How long the waker on X11 gives a wake-up to start a frame before it sends another. Less than
-/// one refresh of a 280 Hz screen, so a wake-up that was lost costs no frame on most screens.
-#[cfg(target_os = "linux")]
-const WAKE_AGAIN: Duration = Duration::from_millis(2);
-
-/// Starts a thread that wakes the sleeping event loop a given number of seconds after each message.
-///
-/// With `blocking_event_loop`, miniquad on X11 sleeps in XNextEvent until an X event comes in, and
-/// macroquad draws a frame only for the input events named in `update_on`. `schedule_update` from
-/// another thread does not end that sleep, and it takes a lock the main loop reads with
-/// `try_lock().unwrap()`, so it could crash the game. Instead this makes a hidden window on the
-/// game's own X connection, and the thread sends it a press of mouse button 6 over a second
-/// connection. miniquad does not check which window an event is for and reads the press as one
-/// notch of sideways wheel, which this game does not use, and macroquad then draws a frame.
-///
-/// One press does not always draw a frame. miniquad counts the events that wait, and when no frame
-/// is due it reads that many and one more. A press that comes in while a frame is still on its way
-/// to the screen waits with the rest: miniquad reads it, notes that a frame is due, and then sleeps
-/// for the one more, until the mouse moves. So the thread presses again every `WAKE_AGAIN` until
-/// the game loop begins a frame. miniquad draws one frame however many presses it reads.
-///
-/// None means there is no X11 with GLX, and the caller must ask for every frame itself.
-#[cfg(target_os = "linux")]
-fn spawn_waker() -> Option<Waker> {
-    use macroquad::miniquad::native::{linux_x11::libx11::XEvent, module::Module};
-    use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
-    type Dpy = *mut c_void;
-    unsafe {
-        let x11 = Module::load("libX11.so.6").ok()?;
-        let gl = Module::load("libGL.so.1").ok()?;
-        let current: unsafe extern "C" fn() -> Dpy = gl.get_symbol("glXGetCurrentDisplay").ok()?;
-        let root: unsafe extern "C" fn(Dpy) -> c_ulong = x11.get_symbol("XDefaultRootWindow").ok()?;
-        let create: unsafe extern "C" fn(Dpy, c_ulong, c_int, c_int, c_uint, c_uint, c_uint, c_ulong, c_ulong) -> c_ulong =
-            x11.get_symbol("XCreateSimpleWindow").ok()?;
-        let open: unsafe extern "C" fn(*const c_char) -> Dpy = x11.get_symbol("XOpenDisplay").ok()?;
-        let send: unsafe extern "C" fn(Dpy, c_ulong, c_int, c_long, *mut XEvent) -> c_int =
-            x11.get_symbol("XSendEvent").ok()?;
-        let flush: unsafe extern "C" fn(Dpy) -> c_int = x11.get_symbol("XFlush").ok()?;
-        // The libraries stay loaded for the life of the game.
-        std::mem::forget((x11, gl));
-        let (main, own) = (current(), open(std::ptr::null()) as usize);
-        if main.is_null() || own == 0 {
-            return None;
-        }
-        // Never mapped, so never seen. The X server sends an event with no mask to the window's maker.
-        let win = create(main, root(main), 0, 0, 1, 1, 0, 0, 0);
-        flush(main);
-        let (tx, rx) = mpsc::channel::<f64>();
-        std::thread::spawn(move || {
-            let mut ev: XEvent = std::mem::zeroed();
-            ev.xbutton.type_0 = 4;
-            ev.xbutton.window = win;
-            ev.xbutton.button = 6;
-            let mut wake = move || {
-                send(own as Dpy, win, 0, 0, &mut ev);
-                flush(own as Dpy);
-            };
-            // What the thread waits for: a message, the moment to wake the loop, or the frame that
-            // the wake-up is for. The last holds the count of frames from before the wake-up.
-            enum Wait {
-                Message,
-                Timer(f64),
-                Frame(u32),
-            }
-            let mut wait = Wait::Message;
-            loop {
-                wait = match wait {
-                    Wait::Message => match rx.recv() {
-                        Ok(s) => Wait::Timer(s),
-                        Err(_) => return,
-                    },
-                    // A newer message replaces the wait.
-                    Wait::Timer(s) => match rx.recv_timeout(Duration::from_secs_f64(s)) {
-                        Ok(s) => Wait::Timer(s),
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            let n = FRAMES.load(Relaxed);
-                            wake();
-                            Wait::Frame(n)
-                        }
-                        Err(_) => return,
-                    },
-                    // No frame yet. miniquad may have read the press and gone back to sleep, so press again.
-                    Wait::Frame(n) => match rx.recv_timeout(WAKE_AGAIN) {
-                        Ok(s) => Wait::Timer(s),
-                        Err(mpsc::RecvTimeoutError::Timeout) if FRAMES.load(Relaxed) == n => {
-                            wake();
-                            Wait::Frame(n)
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => Wait::Message,
-                        Err(_) => return,
-                    },
-                };
-            }
-        });
-        Some(Box::new(move |s| {
-            let _ = tx.send(s);
-        }))
-    }
-}
-
-/// On Android another thread may ask for a frame. `plat::ask_frame` does not ask while the game
-/// is in the background: with no surface to draw on, the request would keep the render thread busy.
-#[cfg(target_os = "android")]
-fn spawn_waker() -> Option<Waker> {
-    let (tx, rx) = mpsc::channel::<f64>();
-    std::thread::spawn(move || {
-        let mut wait = None;
-        loop {
-            wait = match wait {
-                None => match rx.recv() {
-                    Ok(s) => Some(s),
-                    Err(_) => return,
-                },
-                Some(s) => match rx.recv_timeout(Duration::from_secs_f64(s)) {
-                    Ok(s) => Some(s),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        plat::ask_frame();
-                        None
-                    }
-                    Err(_) => return,
-                },
-            };
-        }
-    });
-    Some(Box::new(move |s| {
-        let _ = tx.send(s);
-    }))
-}
-
-/// A web page has no thread to do the waiting: the browser's own timer asks for the frame.
-#[cfg(target_arch = "wasm32")]
-fn spawn_waker() -> Option<Waker> {
-    Some(Box::new(plat::wake_in))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android", target_arch = "wasm32")))]
-fn spawn_waker() -> Option<Waker> {
-    None
 }
 
 /// Seconds from the start of one frame of falling snow to the wake-up for the next, so that the
@@ -3512,20 +3486,21 @@ fn spawn_waker() -> Option<Waker> {
 /// On the desktop it is shorter than one refresh of a 60 Hz or 75 Hz screen. The frame then waits
 /// for the refresh, and the snow keeps step with the screen. A faster screen gets 80 frames a second.
 /// Those fall unevenly on its refreshes, by 2 ms at most, in which the fastest flake moves a tenth of
-/// a pixel. A phone draws a frame as soon as it is asked, so there the gap is a sixtieth of a second.
-/// A browser draws a frame it is asked for at the next refresh, and its timer is too rough to aim
-/// between two of them. So a web page asks at once, and the snow moves on every refresh.
-const SNOW_FRAME: f64 = if plat::ANDROID {
-    1.0 / 60.0
-} else if plat::WEB {
-    0.0
-} else {
-    0.0125
-};
+/// a pixel. A browser draws a frame at the first refresh after it is asked for, and its timer is
+/// rough. So a web page asks well before the refresh of a 60 Hz screen.
+const SNOW_FRAME: f64 = if plat::WEB { 0.010 } else { 0.0125 };
 
-/// The same for the dots on numbers that are ready to open their neighbours. They move slowly, so
-/// 30 frames a second show them well and the game sleeps twice as long.
-const DOT_FRAME: f64 = 1.0 / 30.0;
+/// The same on battery, for a player who has gone still, and for the dots, which move slowly. 30 frames
+/// a second show them well, and the game sleeps far longer.
+const CALM_FRAME: f64 = if plat::WEB { 0.024 } else { 1.0 / 30.0 };
+/// Seconds after the last input at which the snow slows down, and at which it rests.
+const SNOW_SLOW: f64 = 30.0;
+const SNOW_REST: f64 = 120.0;
+/// Seconds after the last input at which the dots rest, each at its largest.
+const DOT_REST: f64 = 10.0;
+/// Seconds after the last input for which a phone's screen keeps its fastest refresh.
+const FAST_SCREEN: f64 = 1.5;
+const MOUSE: [MouseButton; 3] = [MouseButton::Left, MouseButton::Right, MouseButton::Middle];
 /// Seconds for a dot to swell and shrink once.
 const DOT_BEAT: f64 = 1.6;
 
@@ -3548,7 +3523,7 @@ fn conf() -> macroquad::conf::Conf {
             high_dpi: true,
             window_resizable: true,
             platform: miniquad::conf::Platform {
-                // Sleep until there is input. See `spawn_waker` and the end of the main loop.
+                // Sleep until there is input. See `wake::spawn_waker` and the end of the main loop.
                 blocking_event_loop: sleeps(),
                 ..Default::default()
             },
@@ -3571,12 +3546,12 @@ fn conf() -> macroquad::conf::Conf {
 
 #[macroquad::main(conf)]
 async fn main() {
-    let font = || load_ttf_font_from_bytes(include_bytes!("../assets/font.ttf")).expect("font");
-    let mut app = App::new(font(), font());
+    gfx::init(include_bytes!("../assets/font.ttf"));
+    let mut app = App::new();
 
     // Test hooks: --rail left|right, --preset N, --level 4d|2d[:N] (progressive mode, at level N), --boom (open a mine
     // after --autoplay), --dims AxBxCxD, --mines N, --autoplay STEPS, --open PCT, --zoom Z, --size WxH,
-    // --bench zoom|drag, --cap HZ, --secs S, --screen menu|help, --shot FILE, --idle (sleep as in normal play).
+    // --bench zoom|drag, --cap HZ, --secs S, --screen menu|help, --shot FILE, --idle (sleep as in normal play), --seed N.
     let args: Vec<String> = std::env::args().collect();
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let num = |name: &str| arg(name).and_then(|v| v.parse::<f64>().ok());
@@ -3606,7 +3581,8 @@ async fn main() {
     if let Some(t) = arg("--theme") {
         app.set_xmas(t == "xmas");
     }
-    app.clock = num("--clock").unwrap_or(0.0);
+    app.snow_t += num("--clock").unwrap_or(0.0);
+    app.fixed_seed = num("--seed").map(|s| s as u64);
     if let Some(r) = arg("--rail") {
         app.set.rail_left = r != "right";
     }
@@ -3645,13 +3621,16 @@ async fn main() {
     let (mut seen, mut sum_ms, mut max_ms, mut zoom_up, mut drag_from) = (0u32, 0.0f64, 0.0f64, true, None);
     let mut last = get_time();
     let mut spread = [0u32; 16];
-    let waker = if sleeps() { spawn_waker() } else { None };
+    let waker = if sleeps() { wake::spawn_waker() } else { None };
     let hooks = !args.iter().any(|a| a == "--idle") && (shot.is_some() || secs.is_some() || bench.is_some());
-    let mut settled = false;
 
     loop {
         plat::frame_began();
-        FRAMES.fetch_add(1, Relaxed);
+        wake::FRAMES.fetch_add(1, Relaxed);
+        if hooks || autoplay >= 0 {
+            // The hooks below change things behind the game's back.
+            (app.calm, app.active_at) = (false, get_time());
+        }
         if autoplay >= 0 && app.gen.is_none() {
             let g = app.board.grid.clone();
             if !app.board.placed {
@@ -3741,7 +3720,7 @@ async fn main() {
                 if let Some(path) = &shot {
                     get_screen_data().export_png(path);
                 }
-                eprintln!("frames {frames}, whole loop {loop_ms:.3} ms, update+draw calls {:.3} ms", app.frame_ms);
+                eprintln!("frames {frames}, whole loop {loop_ms:.3} ms, update+draw {:.3} ms, of which GPU calls {:.3} ms", app.frame_ms, app.send_ms);
                 let b = &app.board;
                 eprintln!(
                     "state: flags {} open {} lost {} focus {:?} pins {:?} {:?} off {} {} screen {} scroll {} paused {} clock {:.2} focus events {}",
@@ -3757,27 +3736,29 @@ async fn main() {
         // leave a frozen screen.
         if app.quit && !plat::ANDROID && !plat::WEB {
             app.save_game();
+            if let Some(w) = &waker {
+                // miniquad quits only once another event comes in, and none may be due.
+                w(0.0);
+            }
             break;
         }
-        // Sleep until input comes or the picture is due to change. Draw one more frame first, so that
-        // what a click or key changed late in a frame gets shown.
+        // Sleep until input comes or the picture is due to change.
         let wait = if hooks || autoplay >= 0 { 0.0 } else { app.next_wake() };
         match &waker {
             // In the background there is nothing to draw on. Coming back draws a frame by itself.
             _ if !plat::foreground() => {}
-            // Nothing moves but the snow or the dots: sleep between their frames.
-            Some(w) if wait > 0.0 && app.idle_frame().is_some() => {
-                let left = app.idle_frame().unwrap_or(0.0) - (get_time() - app.last_frame);
+            Some(w) if wait > 0.0 => {
+                // With only the snow or the dots to move, sleep between their frames.
+                let show = app.ambience(get_time()).map(|every| every - (get_time() - app.last_frame));
+                let left = show.map_or(wait, |s| s.min(wait));
                 if left > 0.0005 {
-                    w(left.min(wait));
+                    w(left);
                 } else {
                     plat::ask_frame();
                 }
             }
-            Some(w) if wait > 0.0 && settled => w(wait),
             _ => plat::ask_frame(),
         }
-        settled = wait > 0.0 && !settled;
         next_frame().await
     }
 }
@@ -3803,20 +3784,6 @@ mod tests {
             for p in PRESETS.iter().filter(|p| is_flat(p.dims) == flat) {
                 let cube = flat || p.dims.iter().all(|&d| d == p.dims[0]);
                 assert!(!cube || met.contains(&(p.dims, p.mines)), "{} is not a level", p.name);
-            }
-        }
-    }
-
-    #[test]
-    fn digits_have_a_size_for_every_zoom() {
-        for (dpi, top) in [(1.0, 76.8), (1.0, 211.2), (2.0, 76.8), (3.0, 76.8), (1.0, 900.0)] {
-            let sizes = Digits::ladder(dpi, top);
-            assert!(sizes.len() < 70, "{}", sizes.len());
-            assert!(sizes.windows(2).all(|w| w[0] < w[1]));
-            for size in 1..=(top.min(Digits::MOST / dpi) as u16) {
-                let (k, scale) = Digits::pick(&sizes, size as f32);
-                assert!(k >= size && scale > 0.85, "{size} from {k}");
-                assert!(size as f32 * dpi > Digits::EXACT || k == size, "{size} from {k}");
             }
         }
     }
