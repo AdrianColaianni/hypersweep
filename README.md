@@ -88,7 +88,7 @@ In December the game adds lights and snow. You can switch the theme on or off in
 
 ```sh
 packaging/android/build.sh
-adb install -r target/android/hypersweep-1.4.0.apk
+adb install -r target/android/hypersweep-1.5.0.apk
 ```
 
 `packaging/android/README.md` lists the packages the build needs.
@@ -111,8 +111,8 @@ Set the version in `Cargo.toml` and in the APK names in both READMEs, then push 
 
 ```sh
 git push origin master
-git tag -a v1.4.0 -m "Hypersweep 1.4.0"
-git push origin v1.4.0
+git tag -a v1.5.0 -m "Hypersweep 1.5.0"
+git push origin v1.5.0
 ```
 
 `.github/workflows/release.yml` then builds the APK and the Arch package and puts them on a GitHub release. `.github/workflows/pages.yml` builds the web page and puts it on GitHub Pages.
