@@ -68,9 +68,61 @@ const PRESET_KEYS: [(KeyCode, &str); PRESETS.len()] = [
     (KeyCode::Key9, "9"),
 ];
 
+/// The keys that start progressive mode from the menu, 4D then 2D, and how the menu names them.
+const LEVEL_KEYS: [(KeyCode, &str); 2] = [(KeyCode::Key0, "0"), (KeyCode::Minus, "-")];
+
 /// A 2D board: one slice and nothing else.
 fn is_flat(dims: [usize; 4]) -> bool {
     dims[2] == 1 && dims[3] == 1
+}
+
+/// Progressive mode: the most mines a board of `n` cells holds before the board must grow.
+/// It follows a line through the presets of the same kind, so the levels pass through them.
+fn level_room(flat: bool, n: usize) -> usize {
+    let mut pts = PRESETS.iter().filter(|p| is_flat(p.dims) == flat).map(|p| (p.dims.iter().product::<usize>(), p.mines));
+    let mut a = pts.next().unwrap();
+    for b in pts {
+        if n <= b.0 {
+            return a.1 + n.saturating_sub(a.0) * (b.1 - a.1) / (b.0 - a.0);
+        }
+        a = b;
+    }
+    // Past the largest preset the share of mines stays as it is there.
+    n * a.1 / a.0
+}
+
+/// Progressive mode: the next larger board, if there is one.
+fn level_grow(flat: bool, mut d: [usize; 4]) -> Option<[usize; 4]> {
+    if flat {
+        // Up to 16x16 with the sides in step, then wider to 30x16 as the presets go, then taller.
+        let k = if d[1] < d[0] && d[1] < 16 {
+            1
+        } else if d[0] < MAX_SIDE {
+            0
+        } else {
+            1
+        };
+        d[k] += 1;
+    } else {
+        // The first of the shortest sides grows, so the board stays near a hypercube.
+        let k = (0..4).min_by_key(|&k| d[k]).unwrap();
+        d[k] += 1;
+    }
+    (d.iter().all(|&x| x <= MAX_SIDE) && d.iter().product::<usize>() <= MAX_CELLS).then_some(d)
+}
+
+/// Progressive mode: the board of a level. Level 0 is the easiest preset and each level has one
+/// mine more than the last. The board is the smallest that has room for the mines.
+fn level_board(flat: bool, level: usize) -> ([usize; 4], usize) {
+    let first = PRESETS.iter().find(|p| is_flat(p.dims) == flat).unwrap();
+    let (mut dims, mines) = (first.dims, first.mines + level);
+    while mines > level_room(flat, dims.iter().product()) {
+        match level_grow(flat, dims) {
+            Some(d) => dims = d,
+            None => break,
+        }
+    }
+    (dims, clamp_mines(dims, mines))
 }
 
 /// The board's size and mines in words. A 2D board gives two sides only.
@@ -171,6 +223,10 @@ struct Settings {
     /// A phone on its side has its rail at the left, not the right.
     rail_left: bool,
     best: HashMap<String, f32>,
+    /// Progressive mode: New starts the board of the level reached, not the last board again.
+    prog: bool,
+    /// The level reached in progressive mode, on 4D boards and on 2D boards. The first level is 0.
+    level: [usize; 2],
     /// Test runs must not touch the player's files.
     readonly: bool,
     first_run: bool,
@@ -190,7 +246,9 @@ impl Settings {
             hold: 0.35,
             rail_left: true,
             best: HashMap::new(),
-            readonly: std::env::args().any(|a| ["--shot", "--preset", "--dims", "--bench", "--secs", "--touches", "--theme", "--away"].contains(&a.as_str())),
+            prog: false,
+            level: [0; 2],
+            readonly: std::env::args().any(|a| ["--shot", "--preset", "--level", "--dims", "--bench", "--secs", "--touches", "--theme", "--away"].contains(&a.as_str())),
             first_run: false,
         };
         let Some(text) = plat::read("config") else {
@@ -213,6 +271,9 @@ impl Settings {
                 "anim" => s.anim = v == "1",
                 "xmas" => s.xmas = Some(v == "1"),
                 "rail_left" => s.rail_left = v == "1",
+                "prog" => s.prog = v == "1",
+                "level4" => s.level[0] = v.parse().unwrap_or(0),
+                "level2" => s.level[1] = v.parse().unwrap_or(0),
                 "scale" => s.scale = v.parse::<f32>().ok().filter(|x| x.is_finite()).unwrap_or(1.0).clamp(0.5, 3.0),
                 "hold" => s.hold = v.parse::<f32>().ok().filter(|x| x.is_finite()).unwrap_or(0.35).clamp(0.15, 0.8),
                 _ => {
@@ -224,6 +285,11 @@ impl Settings {
             }
         }
         s.mines = clamp_mines(s.dims, s.mines);
+        if s.prog {
+            // A game that ended moved the level, and the next board is that level's.
+            let flat = is_flat(s.dims);
+            (s.dims, s.mines) = level_board(flat, s.level[flat as usize]);
+        }
         s
     }
 
@@ -233,8 +299,9 @@ impl Settings {
         }
         let d = self.dims;
         let mut out = format!(
-            "dims={}x{}x{}x{}\nmines={}\nfair={}\ndelta={}\ncascade={}\nanim={}\nscale={}\nhold={}\nrail_left={}\n",
-            d[0], d[1], d[2], d[3], self.mines, self.fair as u8, self.delta as u8, self.cascade as u8, self.anim as u8, self.scale, self.hold, self.rail_left as u8
+            "dims={}x{}x{}x{}\nmines={}\nfair={}\ndelta={}\ncascade={}\nanim={}\nscale={}\nhold={}\nrail_left={}\nprog={}\nlevel4={}\nlevel2={}\n",
+            d[0], d[1], d[2], d[3], self.mines, self.fair as u8, self.delta as u8, self.cascade as u8, self.anim as u8, self.scale, self.hold, self.rail_left as u8,
+            self.prog as u8, self.level[0], self.level[1]
         );
         if let Some(on) = self.xmas {
             out += &format!("xmas={}\n", on as u8);
@@ -289,6 +356,8 @@ struct App {
     fair: Option<bool>,
     undo: Vec<Snapshot>,
     assisted: bool,
+    /// Progressive mode: this board has moved the level, and cannot move it again.
+    scored: bool,
     elapsed: f64,
     last_frame: f64,
     new_best: bool,
@@ -395,6 +464,7 @@ impl App {
             fair: None,
             undo: vec![],
             assisted: false,
+            scored: false,
             elapsed: 0.0,
             last_frame: 0.0,
             new_best: false,
@@ -480,7 +550,7 @@ impl App {
         }
         let d = b.grid.dims;
         let mut out = format!(
-            "1 {} {} {} {} {} {} {} {}\n",
+            "1 {} {} {} {} {} {} {} {} {}\n",
             d[0],
             d[1],
             d[2],
@@ -488,7 +558,8 @@ impl App {
             self.elapsed,
             self.assisted as u8,
             (self.fair == Some(true)) as u8,
-            self.first.map_or(-1, |f| f as i64)
+            self.first.map_or(-1, |f| f as i64),
+            self.scored as u8
         );
         out.extend(b.mine.iter().map(|&m| if m { '1' } else { '0' }));
         out.push('\n');
@@ -505,7 +576,8 @@ impl App {
         let text = plat::read("save")?;
         let mut lines = text.lines();
         let head: Vec<&str> = lines.next()?.split(' ').collect();
-        if head.len() != 9 || head[0] != "1" {
+        // The last field came with progressive mode. A file from before has nine.
+        if !(9..=10).contains(&head.len()) || head[0] != "1" {
             return None;
         }
         let mut dims = [0usize; 4];
@@ -537,6 +609,7 @@ impl App {
         self.assisted = head[6] == "1";
         self.fair = Some(head[7] == "1");
         self.first = head[8].parse::<usize>().ok().filter(|&f| f < n);
+        self.scored = head.get(9) == Some(&"1");
         self.msg = "Resumed the saved game.".to_string();
         self.msg_until = get_time() + 6.0;
         Some(())
@@ -544,7 +617,18 @@ impl App {
 
     // ---------- game flow ----------
 
-    fn new_game(&mut self, dims: [usize; 4], mines: usize) {
+    /// A board the player picked by size. It ends progressive mode.
+    fn pick(&mut self, dims: [usize; 4], mines: usize) {
+        self.new_game(dims, mines, false);
+    }
+
+    /// Progressive mode: the board of the level reached, 2D or 4D.
+    fn play_level(&mut self, flat: bool) {
+        let (dims, mines) = level_board(flat, self.set.level[flat as usize]);
+        self.new_game(dims, mines, true);
+    }
+
+    fn new_game(&mut self, dims: [usize; 4], mines: usize, prog: bool) {
         let mines = clamp_mines(dims, mines);
         if dims != self.board.grid.dims {
             self.board = Board::new(Arc::new(Grid::new(dims)), mines);
@@ -567,6 +651,7 @@ impl App {
         self.fair = None;
         self.undo.clear();
         self.assisted = false;
+        self.scored = false;
         self.elapsed = 0.0;
         self.new_best = false;
         self.hint = None;
@@ -581,9 +666,10 @@ impl App {
         }
         self.msg_until = 0.0;
         self.screen = Screen::Game;
-        if (dims, mines) != (self.set.dims, self.set.mines) {
+        if (dims, mines, prog) != (self.set.dims, self.set.mines, self.set.prog) {
             self.set.dims = dims;
             self.set.mines = mines;
+            self.set.prog = prog;
             self.set.save();
         }
         self.custom = (dims, mines);
@@ -600,8 +686,10 @@ impl App {
                 "Press N again to discard this game."
             });
             self.confirm_new = get_time() + 4.0;
+        } else if self.set.prog {
+            self.play_level(is_flat(self.set.dims));
         } else {
-            self.new_game(self.set.dims, self.set.mines);
+            self.pick(self.set.dims, self.set.mines);
         }
     }
 
@@ -660,6 +748,19 @@ impl App {
                 self.set.save();
                 self.new_best = true;
             }
+        }
+        if self.set.prog && !self.scored && self.board.over() {
+            // A win adds a mine to the next board and a hit mine takes one away. A board counts once,
+            // so a win after an undone mine leaves the level where the mine put it.
+            self.scored = true;
+            let flat = is_flat(self.set.dims);
+            let level = &mut self.set.level[flat as usize];
+            if self.board.status == Status::Lost {
+                *level = level.saturating_sub(1);
+            } else if level_board(flat, *level + 1) != level_board(flat, *level) {
+                *level += 1;
+            }
+            self.set.save();
         }
         if let (Some(e), false) = (self.board.exploded, self.auto_fit) {
             self.ensure_visible(e);
@@ -1384,7 +1485,12 @@ impl App {
         if self.screen == Screen::Menu {
             for ((k, _), p) in PRESET_KEYS.iter().zip(PRESETS.iter()) {
                 if is_key_pressed(*k) {
-                    self.new_game(p.dims, p.mines);
+                    self.pick(p.dims, p.mines);
+                }
+            }
+            for (flat, (k, _)) in LEVEL_KEYS.iter().enumerate() {
+                if is_key_pressed(*k) {
+                    self.play_level(flat == 1);
                 }
             }
         }
@@ -2003,6 +2109,30 @@ impl App {
         self.ctext("Resumes when this window has focus", cx, cy + 32.0 * s, 14.0 * s, pal().dim);
     }
 
+    /// The boards of the menu: progressive mode on 4D and on 2D, then the presets. Each has a name,
+    /// a line about its size, its best time if it has one, and whether it is the one in play.
+    fn cards(&self) -> Vec<(String, String, Option<f32>, bool)> {
+        let (set, flat) = (&self.set, is_flat(self.set.dims));
+        let levels = [false, true].map(|f| {
+            let (dims, mines) = level_board(f, set.level[f as usize]);
+            let sub = format!("Level {}: {}", set.level[f as usize] + 1, size_text(dims, mines));
+            (format!("Progressive {}", if f { "2D" } else { "4D" }), sub, None, set.prog && f == flat)
+        });
+        let presets = PRESETS.iter().map(|p| {
+            let best = set.best.get(&best_key(p.dims, p.mines, set.fair)).copied();
+            (p.name.to_string(), size_text(p.dims, p.mines), best, !set.prog && (p.dims, p.mines) == (set.dims, set.mines))
+        });
+        levels.into_iter().chain(presets).collect()
+    }
+
+    /// Starts the board of a card. `k` counts along `cards`.
+    fn play_card(&mut self, k: usize) {
+        match k.checked_sub(2) {
+            None => self.play_level(k == 1),
+            Some(k) => self.pick(PRESETS[k].dims, PRESETS[k].mines),
+        }
+    }
+
     /// What a button of the bars does. `k` counts along `BUTTONS`.
     fn button_act(&mut self, k: usize) {
         match k {
@@ -2026,6 +2156,9 @@ impl App {
         let left = b.grid.n - b.mines.min(b.grid.n) - b.revealed;
         let size = size_text(b.grid.dims, b.mines);
         let t = fmt_time(self.elapsed);
+        // Progressive mode: the level that New starts. Until this board moves it, that is this board's own.
+        let level = self.set.prog.then(|| self.set.level[self.flat() as usize] + 1);
+        let own = level.filter(|_| !self.scored).map_or(String::new(), |l| format!("Level {l}  -  "));
         if self.gen.is_some() {
             return (vec!["Generating board...".to_string(), "Generating...".to_string()], pal().gold);
         }
@@ -2039,27 +2172,40 @@ impl App {
                     ""
                 };
                 let mut v = vec![format!("Solved in {t}{note}"), format!("Solved in {t}")];
-                if !touch {
-                    v.insert(0, format!("Solved in {t}{note}  -  N: new game"));
+                match (touch, level) {
+                    (true, Some(l)) => v.insert(0, format!("Solved in {t}{note}.  New starts level {l}")),
+                    (true, None) => {}
+                    (false, Some(l)) => v.insert(0, format!("Solved in {t}{note}  -  N: level {l}")),
+                    (false, None) => v.insert(0, format!("Solved in {t}{note}  -  N: new game")),
                 }
                 (v, pal().green)
             }
-            Status::Lost if touch => (
-                vec!["Game over.  Undo takes back the last move".to_string(), "Game over".to_string()],
-                pal().red,
-            ),
-            Status::Lost => (
-                vec!["Game over.  U: undo   N: new game".to_string(), "Game over.  U: undo".to_string(), "Game over".to_string()],
-                pal().red,
-            ),
+            Status::Lost => {
+                let mut v = vec!["Game over".to_string()];
+                match (touch, level) {
+                    (true, Some(l)) => v.insert(0, format!("Game over.  New starts level {l}.  Undo takes back the last move")),
+                    (true, None) => v.insert(0, "Game over.  Undo takes back the last move".to_string()),
+                    (false, _) => {
+                        let next = level.map_or("new game".to_string(), |l| format!("level {l}"));
+                        v.insert(0, "Game over.  U: undo".to_string());
+                        v.insert(0, format!("Game over.  U: undo   N: {next}"));
+                    }
+                }
+                (v, pal().red)
+            }
             Status::Playing if self.paused => (vec!["Paused".to_string()], pal().gold),
-            Status::Playing => (
-                vec![format!("{size}  -  {left} cells to open{fair}"), format!("{left} cells to open{fair}"), format!("{left} to open")],
-                pal().dim,
-            ),
+            Status::Playing => {
+                let mut v = vec![format!("{size}  -  {left} cells to open{fair}"), format!("{left} cells to open{fair}"), format!("{left} to open")];
+                if !own.is_empty() {
+                    v.insert(0, format!("{own}{}", v[0]));
+                }
+                (v, pal().dim)
+            }
             Status::Ready => {
                 let verb = if touch { "tap" } else { "click" };
-                (vec![format!("{size}  -  {verb} any cell to start"), size.clone()], pal().dim)
+                let mut v = vec![format!("{own}{size}  -  {verb} any cell to start"), format!("{own}{size}"), size.clone()];
+                v.dedup();
+                (v, pal().dim)
             }
         }
     }
@@ -2256,7 +2402,6 @@ impl App {
         self.draw_flag(lx - ic - 2.0 * s, mid - ic / 2.0, ic, pal().red);
 
         // Status in the middle. Longest first; the first one that fits is shown.
-        let size = size_text(b.grid.dims, b.mines);
         let (forms, col) = self.status_forms();
         let room = lx - ic - x - if narrow { 8.0 } else { 20.0 } * s;
         if let Some(status) = forms.iter().find(|f| self.tw(f, 15.0 * s) < room) {
@@ -2271,7 +2416,7 @@ impl App {
             // Two lines over the buttons, centred.
             let (text, c) = info.unwrap_or_else(|| {
                 let tip = match b.status {
-                    Status::Ready => format!("{size}  -  tap any cell to start"),
+                    Status::Ready => forms[0].clone(),
                     _ => "Tap: flag.  Hold: open.  Tap a number: open its neighbours.".to_string(),
                 };
                 (tip, pal().dim)
@@ -2369,7 +2514,8 @@ impl App {
         // On its side a phone shows few rows, so each row holds twice as much.
         let land = self.side();
         let per = if land { 4 } else { 2 };
-        let rows = (PRESETS.len() as f32 / per as f32).ceil();
+        let cards = self.cards();
+        let rows = (cards.len() as f32 / per as f32).ceil();
         let opts = [
             ("No-guess boards", self.set.fair),
             ("Numbers show mines left to flag", self.set.delta),
@@ -2398,20 +2544,20 @@ impl App {
 
         // Boards, two to a row, or four on a phone on its side.
         let pw = (w - gap * (per - 1) as f32) / per as f32;
-        for (k, p) in PRESETS.iter().enumerate() {
+        for (k, (name, sub, best, cur)) in cards.into_iter().enumerate() {
             let rr = Rect::new(x + (k % per) as f32 * (pw + gap), y + (k / per) as f32 * (ph + gap), pw, ph);
-            let cur = (p.dims, p.mines) == (self.set.dims, self.set.mines);
             let go = self.button(rr, "", cur);
-            self.text(p.name, rr.x + 10.0 * s, rr.y + 22.0 * s, 16.0 * s, pal().text);
-            let sub = size_text(p.dims, p.mines);
-            self.text(&sub, rr.x + 10.0 * s, rr.y + 42.0 * s, small, if cur { pal().text } else { pal().dim });
-            if let Some(t) = self.set.best.get(&best_key(p.dims, p.mines, self.set.fair)) {
-                let t = fmt_time(*t as f64);
+            self.text(&name, rr.x + 10.0 * s, rr.y + 22.0 * s, 16.0 * s, pal().text);
+            // A high level has a long line, so its letters shrink to fit.
+            let fit = small.min(small * (pw - 20.0 * s) / self.tw(&sub, small));
+            self.text(&sub, rr.x + 10.0 * s, rr.y + 42.0 * s, fit, if cur { pal().text } else { pal().dim });
+            if let Some(t) = best {
+                let t = fmt_time(t as f64);
                 self.text(&t, rr.x + pw - self.tw(&t, 13.0 * s) - 10.0 * s, rr.y + 22.0 * s, 13.0 * s, pal().gold);
             }
             if go {
                 self.clip = None;
-                self.new_game(p.dims, p.mines);
+                self.play_card(k);
                 return;
             }
         }
@@ -2470,7 +2616,7 @@ impl App {
         self.text(&format!("{} cells, {:.1}% mines", n, mines as f32 * 100.0 / n as f32), px, mid(y), 13.0 * s, pal().dim);
         if self.button(Rect::new(x + w - 130.0 * s, y, 130.0 * s, bh), "Play", false) {
             self.clip = None;
-            self.new_game(dims, mines);
+            self.pick(dims, mines);
             return;
         }
         y += bh + gap + 8.0 * s;
@@ -2577,7 +2723,8 @@ impl App {
             ("New", "start a new board of the same size"),
             ("Menu", "choose a board and change settings"),
         ];
-        const END: [&str; 2] = [
+        const END: [&str; 3] = [
+            "Progressive boards add a mine after each win and drop one after each mine you hit.",
             "A dot marks a number with all its mines flagged.",
             "Games save automatically and resume at the next launch.",
         ];
@@ -2674,31 +2821,33 @@ impl App {
         let s = self.s;
         // A line of options, and a line of two boards.
         let (row, card, gap) = (38.0 * s, 50.0 * s, 6.0 * s);
-        let r = self.panel(600.0 * s, 20.0 * s + card * PRESETS.len().div_ceil(2) as f32 + row * 11.1, "Boards and settings");
+        let cards = self.cards();
+        let card_rows = cards.len().div_ceil(2) as f32;
+        let r = self.panel(600.0 * s, 20.0 * s + card * card_rows + row * 11.1, "Boards and settings");
         let (x, w) = (r.x + 20.0 * s, r.w - 40.0 * s);
         let mut y = r.y + 56.0 * s;
         let small = 13.0 * s;
 
         let pw = (w - gap) / 2.0;
-        for (k, p) in PRESETS.iter().enumerate() {
+        for (k, (name, sub, best, cur)) in cards.into_iter().enumerate() {
             let rr = Rect::new(x + (k % 2) as f32 * (pw + gap), y + (k / 2) as f32 * card, pw, card - gap);
-            let cur = (p.dims, p.mines) == (self.set.dims, self.set.mines);
             let go = self.button(rr, "", cur);
             let (y1, y2) = (rr.y + 18.0 * s, rr.y + 36.0 * s);
             let ink = if cur { pal().text } else { pal().dim };
-            self.text(PRESET_KEYS[k].1, rr.x + 12.0 * s, y1, 15.0 * s, ink);
-            self.text(p.name, rr.x + 34.0 * s, y1, 15.0 * s, pal().text);
-            self.text(&size_text(p.dims, p.mines), rr.x + 34.0 * s, y2, small, ink);
-            if let Some(t) = self.set.best.get(&best_key(p.dims, p.mines, self.set.fair)) {
-                let t = format!("best {}", fmt_time(*t as f64));
+            let key = k.checked_sub(2).map_or(LEVEL_KEYS[k % 2].1, |k| PRESET_KEYS[k].1);
+            self.text(key, rr.x + 12.0 * s, y1, 15.0 * s, ink);
+            self.text(&name, rr.x + 34.0 * s, y1, 15.0 * s, pal().text);
+            self.text(&sub, rr.x + 34.0 * s, y2, small, ink);
+            if let Some(t) = best {
+                let t = format!("best {}", fmt_time(t as f64));
                 self.text(&t, rr.x + pw - self.tw(&t, small) - 12.0 * s, y1, small, pal().gold);
             }
             if go {
-                self.new_game(p.dims, p.mines);
+                self.play_card(k);
                 return;
             }
         }
-        y += PRESETS.len().div_ceil(2) as f32 * card;
+        y += card_rows * card;
 
         // Custom board.
         y += 8.0 * s;
@@ -2757,7 +2906,7 @@ impl App {
             pal().dim,
         );
         if self.button(Rect::new(x + w - 110.0 * s, y, 110.0 * s, bh), "Play", false) {
-            self.new_game(dims, mines);
+            self.pick(dims, mines);
             return;
         }
         y += row + 10.0 * s;
@@ -2828,7 +2977,7 @@ impl App {
             ("", "in its own slice and in each of the 8 slices around that slice."),
         ];
         const INTRO_FLAT: [(&str, &str); 1] = [("", "A number counts the mines among the 8 cells around it.")];
-        const LINES: [(&str, &str); 23] = [
+        const LINES: [(&str, &str); 24] = [
             ("", "Hover over a cell to highlight its neighbours."),
             ("", ""),
             ("Left click", "open a cell"),
@@ -2850,6 +2999,7 @@ impl App {
             ("N, R", "new game, restart this board"),
             ("Esc", "choose a board and change settings"),
             ("F11, Ctrl + and -", "full screen, text size"),
+            ("", "Progressive boards add a mine after each win and drop one after each mine you hit."),
             ("", "A dot marks a number with all its mines flagged."),
             ("", "Games save automatically and resume at the next launch."),
         ];
@@ -2876,7 +3026,7 @@ impl App {
         let t0 = get_time();
         let auto = if screen_dpi_scale() <= 1.0 && screen_height() > 1500.0 { 2.0 } else { 1.0 };
         // Never so big that the menu and help panels fall off the window.
-        let room = (screen_width() / 700.0).min(screen_height() / 740.0);
+        let room = (screen_width() / 700.0).min(screen_height() / 750.0);
         let mut s = (auto * self.set.scale).min(room).max(0.4);
         let size = vec2(screen_width(), screen_height());
         if self.touch {
@@ -3352,20 +3502,27 @@ async fn main() {
     let font = load_ttf_font_from_bytes(include_bytes!("../assets/font.ttf")).expect("font");
     let mut app = App::new(font);
 
-    // Test hooks: --rail left|right, --preset N, --dims AxBxCxD, --mines N, --autoplay STEPS, --open PCT, --zoom Z, --size WxH,
+    // Test hooks: --rail left|right, --preset N, --level 4d|2d[:N] (progressive mode, at level N), --boom (open a mine
+    // after --autoplay), --dims AxBxCxD, --mines N, --autoplay STEPS, --open PCT, --zoom Z, --size WxH,
     // --bench zoom|drag, --cap HZ, --secs S, --screen menu|help, --shot FILE, --idle (sleep as in normal play).
     let args: Vec<String> = std::env::args().collect();
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let num = |name: &str| arg(name).and_then(|v| v.parse::<f64>().ok());
     if let Some(p) = arg("--preset").and_then(|p| p.parse::<usize>().ok()) {
         let p = &PRESETS[p.clamp(1, PRESETS.len()) - 1];
-        app.new_game(p.dims, p.mines);
+        app.pick(p.dims, p.mines);
+    }
+    if let Some(l) = arg("--level") {
+        let (kind, n) = l.split_once(':').unwrap_or((&l, "1"));
+        let flat = kind == "2d";
+        app.set.level[flat as usize] = n.parse::<usize>().unwrap_or(1).max(1) - 1;
+        app.play_level(flat);
     }
     if let Some(d) = arg("--dims") {
         let d: Vec<usize> = d.split('x').filter_map(|p| p.parse().ok()).collect();
         if d.len() == 4 && d.iter().product::<usize>() <= MAX_CELLS {
             let t0 = std::time::Instant::now();
-            app.new_game([d[0], d[1], d[2], d[3]], num("--mines").unwrap_or(1.0) as usize);
+            app.pick([d[0], d[1], d[2], d[3]], num("--mines").unwrap_or(1.0) as usize);
             eprintln!("new_game {:.2} ms", t0.elapsed().as_secs_f64() * 1000.0);
         }
     }
@@ -3453,6 +3610,11 @@ async fn main() {
                 if let Some(z) = num("--zoom") {
                     app.zoom = z as f32;
                     app.auto_fit = false;
+                }
+                if args.iter().any(|a| a == "--boom") {
+                    if let Some(m) = (0..g.n).find(|&i| app.board.mine[i] && app.board.state[i] == HIDDEN) {
+                        app.act_reveal(m);
+                    }
                 }
                 // --pins A,B: pin two cells by index.
                 if let Some(v) = arg("--pins") {
@@ -3545,5 +3707,40 @@ async fn main() {
         }
         settled = wait > 0.0 && !settled;
         next_frame().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn levels_add_a_mine_and_pass_the_presets() {
+        for flat in [false, true] {
+            let mut last = level_board(flat, 0);
+            let mut met = vec![last];
+            for level in 1..250 {
+                let (dims, mines) = level_board(flat, level);
+                assert_eq!(mines, last.1 + 1, "level {level}");
+                assert!((0..4).all(|k| dims[k] >= last.0[k]), "level {level} shrank");
+                // Only the largest board takes more mines than it has room for.
+                assert!(mines <= level_room(flat, dims.iter().product()) || level_grow(flat, dims).is_none());
+                last = (dims, mines);
+                met.push(last);
+            }
+            for p in PRESETS.iter().filter(|p| is_flat(p.dims) == flat) {
+                let cube = flat || p.dims.iter().all(|&d| d == p.dims[0]);
+                assert!(!cube || met.contains(&(p.dims, p.mines)), "{} is not a level", p.name);
+            }
+        }
+    }
+
+    #[test]
+    fn levels_stop_at_the_largest_board() {
+        for flat in [false, true] {
+            let (dims, mines) = level_board(flat, 1_000_000);
+            assert!(level_grow(flat, dims).is_none());
+            assert_eq!(mines, clamp_mines(dims, usize::MAX));
+        }
     }
 }

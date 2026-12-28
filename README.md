@@ -13,6 +13,7 @@ Minesweeper on 2D and 4D boards.
 - **Undo.** Take back any move, even a hit mine. A game with an undone mine sets no best time.
 - **Many board sizes.** The 4D boards run from 4x4x4x4 with 6 mines to 10x10x10x6 with 360. Custom boards go up to 50,000 cells.
 - **2D.** The 2D boards are 9x9, 16x16 and 30x16.
+- **Progressive mode.** It starts on the easiest board, 4D or 2D. Each win adds a mine and each mine you hit takes one away. The board grows and shrinks to fit the mines.
 
 It plays with a mouse, a keyboard or a finger. It saves on close and resumes at the next launch.
 
